@@ -9297,7 +9297,22 @@ fn character_dataset_studio_ui_workflow_scoring_and_lora_handoff() {
     assert_eq!(lora_after.tuning.lora_train.rank, 32);
     assert_eq!(lora_after.tuning.lora_train.steps, 1500);
 
-    // 9. Duplicating a CHAR item selects WorkItemConfig and resets linked LoRA / candidates.
+    // 9. Duplicating a CHAR item selects WorkItemConfig, resets linked LoRA / output folder,
+    //    and preserves existing shot candidates for reuse.
+    let orig_cand_count = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .work_items
+        .iter()
+        .find(|w| w.id == char_id)
+        .unwrap()
+        .tuning
+        .character_dataset
+        .candidates
+        .len();
     let char_idx = rt
         .state
         .active_project
@@ -9330,7 +9345,11 @@ fn character_dataset_studio_ui_workflow_scoring_and_lora_handoff() {
             .linked_lora_work_item_id
             .is_none()
     );
-    assert!(dup_wi.tuning.character_dataset.candidates.is_empty());
+    assert!(dup_wi.tuning.character_dataset.output_folder_id.is_none());
+    assert_eq!(
+        dup_wi.tuning.character_dataset.candidates.len(),
+        orig_cand_count
+    );
 
     // 10. visible_tree_nodes excludes hidden prompt sub-nodes on CHAR and includes Tuning.
     let vis = rt.state.visible_tree_nodes();
@@ -10381,6 +10400,9 @@ fn custom_stage2_shot_count_ui_and_lora_step_scaling() {
         assert_eq!(ch.stage2_shot_count(), 40);
         assert_eq!(ch.shots.len(), 48);
     }
+    // Once current Stage 2 count matches the slider, the default-slot resize button hides
+    // so it cannot be confused with `Rewrite All Shots (LLM)...`.
+    assert!(rt.find("char-build-custom-shots").is_none());
 
     // 2. Incrementing Stage 2 Shots past 48 via slider '+' displays the likeness-dilution advisory.
     for _ in 0..5 {
@@ -10901,7 +10923,23 @@ fn character_destructive_llm_rewrite_shot_reuse_inline_edit_and_multiconcept_lor
         .select_tree_node(TreeSelection::WorkItemConfig("char-qol".to_owned()));
     rt.frame(0.0);
 
-    // 1. Opening destructive rewrite confirm modal defaults clear_stage2_candidates = true when candidates exist.
+    // 1. Concept-only rewrite confirm works even when Scene Theme is blank, and explicit theme takes precedence.
+    rt.state.simple_tuning.char_theme_hint = TextEdit::new("");
+    rt.state.active_project.as_mut().unwrap().project.work_items[0]
+        .tuning
+        .character_dataset
+        .theme_hint
+        .clear();
+    rt.state
+        .open_rewrite_character_shots_confirm("char-qol".to_owned());
+    let concept_modal =
+        rt.state.rewrite_character_shots_confirm.as_ref().expect(
+            "rewrite confirm modal should open with concept tags even without explicit theme",
+        );
+    assert!(concept_modal.theme.contains("Neon Sneakers"));
+    rt.state.rewrite_character_shots_confirm = None;
+
+    rt.state.simple_tuning.char_theme_hint = TextEdit::new("cyberpunk neon courier");
     rt.state
         .open_rewrite_character_shots_confirm("char-qol".to_owned());
     let modal = rt
@@ -10909,6 +10947,7 @@ fn character_destructive_llm_rewrite_shot_reuse_inline_edit_and_multiconcept_lor
         .rewrite_character_shots_confirm
         .as_ref()
         .expect("rewrite confirm modal should open");
+    assert_eq!(modal.theme, "cyberpunk neon courier");
     assert_eq!(modal.existing_stage2_candidates, 1);
     assert!(modal.clear_stage2_candidates);
     assert!(modal.plan_summary.contains("Detail"));

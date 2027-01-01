@@ -1248,6 +1248,36 @@ impl State {
         });
     }
 
+    /// Resolves the effective rewrite theme for Local LLM shot authoring: uses `theme_hint` when
+    /// provided, or synthesizes a concept-focused theme from the character's domain and signature
+    /// concept tags so concept-only rewrites work without requiring a genre prompt.
+    fn effective_character_rewrite_theme(ch: &project::CharacterDatasetConfig) -> Option<String> {
+        let explicit = ch.theme_hint.trim();
+        if !explicit.is_empty() {
+            return Some(explicit.to_owned());
+        }
+        if ch.concept_tags.is_empty() {
+            return None;
+        }
+        let labels: Vec<String> = ch
+            .concept_tags
+            .iter()
+            .map(|t| {
+                let lbl = t.label.trim();
+                if !lbl.is_empty() {
+                    lbl.to_owned()
+                } else {
+                    t.display_name()
+                }
+            })
+            .collect();
+        Some(format!(
+            "{} scenes highlighting {}",
+            ch.domain.label(),
+            labels.join(", ")
+        ))
+    }
+
     /// Opens the destructive confirmation dialog before authoring a brand-new Stage 2 shot list
     /// from scratch via Local LLM tailored to character, theme, and signature concept tags.
     pub(crate) fn open_rewrite_character_shots_confirm(&mut self, work_item_id: String) {
@@ -1270,13 +1300,12 @@ impl State {
             return;
         };
         let ch = &wi.tuning.character_dataset;
-        let theme = ch.theme_hint.trim().to_owned();
-        if theme.is_empty() {
+        let Some(theme) = Self::effective_character_rewrite_theme(ch) else {
             self.status_text =
-                "Enter a Scene Theme (e.g. '1920s noir detective') before rewriting shots."
+                "Enter a Scene Theme (or add a Signature Concept Tag) before rewriting shots."
                     .to_owned();
             return;
-        }
+        };
         let target_count = match ch.pack_size {
             project::CharacterPackSize::Compact12 => 12,
             project::CharacterPackSize::Standard20 => 20,
@@ -1346,13 +1375,12 @@ impl State {
                 return;
             };
             let ch = &mut wi.tuning.character_dataset;
-            let theme = ch.theme_hint.trim().to_owned();
-            if theme.is_empty() {
+            let Some(theme) = Self::effective_character_rewrite_theme(ch) else {
                 self.status_text =
-                    "Enter a theme (e.g. '1920s noir detective') before rewriting shots."
+                    "Enter a Scene Theme (or add a Signature Concept Tag) before rewriting shots."
                         .to_owned();
                 return;
-            }
+            };
             let target_count = match ch.pack_size {
                 project::CharacterPackSize::Compact12 => 12,
                 project::CharacterPackSize::Standard20 => 20,

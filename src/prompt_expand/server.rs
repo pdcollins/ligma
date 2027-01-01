@@ -1486,14 +1486,36 @@ pub fn tailor_character_shots_with_llm(
             exit_code: None,
         });
     }
-    let theme = theme.trim();
-    if theme.is_empty() {
-        return Err(ExpansionFailure {
-            summary: "Theme is empty".to_owned(),
-            details: "Enter a genre or setting theme (e.g. '1920s noir detective' or 'cyberpunk neon courier') before tailoring shots.".to_owned(),
-            exit_code: None,
-        });
-    }
+    let effective_theme = {
+        let trimmed = theme.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_owned()
+        } else if !concept_tags.is_empty() {
+            let names: Vec<String> = concept_tags
+                .iter()
+                .map(|t| {
+                    let lbl = t.label.trim();
+                    if !lbl.is_empty() {
+                        lbl.to_owned()
+                    } else {
+                        t.display_name()
+                    }
+                })
+                .collect();
+            format!(
+                "{} scenes highlighting {}",
+                domain.label(),
+                names.join(", ")
+            )
+        } else {
+            return Err(ExpansionFailure {
+                summary: "Theme is empty".to_owned(),
+                details: "Enter a genre or setting theme (e.g. '1920s noir detective' or 'cyberpunk neon courier') or add a Signature Concept Tag before rewriting shots.".to_owned(),
+                exit_code: None,
+            });
+        }
+    };
+    let theme = effective_theme.as_str();
     if shots.is_empty() {
         return Ok(Vec::new());
     }

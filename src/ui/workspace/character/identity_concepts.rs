@@ -112,47 +112,50 @@ pub(super) fn render_identity_profile_section(
         let target_s2 = cfg.custom_shot_count.clamp(8, 64) as usize;
         let current_s2 = cfg.stage2_shot_count();
         let needs_build = current_s2 != target_s2;
-        let build_btn = if needs_build {
-            char_primary_btn(
-                "char-build-custom-shots",
-                format!("Build {target_s2} Shots"),
-                true,
-                t,
-                accent,
-                move |s| {
-                    mutate_char_cfg(s, &id_build_n, |c| {
-                        c.rebuild_stage2_for_count(target_s2);
-                    });
-                    s.status_text = format!(
-                        "Updated Stage 2 shot list to {target_s2} diverse shots (preserving Stage 1 anchors and existing candidates)."
-                    );
-                },
-            )
-        } else {
-            char_secondary_btn(
-                "char-build-custom-shots",
-                format!("Rebuild {target_s2} Shots"),
-                true,
-                t,
-                move |s| {
-                    mutate_char_cfg(s, &id_build_n, |c| {
-                        c.rebuild_stage2_for_count(target_s2);
-                    });
-                    s.status_text = format!(
-                        "Rebuilt Stage 2 shot list to {target_s2} diverse shots (preserving Stage 1 anchors and existing candidates)."
-                    );
-                },
-            )
-        };
         let status_caption = if needs_build {
             format!(
-                "Current list has {current_s2} Stage 2 shot(s) — click Build {target_s2} Shots to resize (preserves Stage 1 anchors, edits & candidates)."
+                "Current list has {current_s2} Stage 2 shot(s). Click Resize to add/trim default slots without LLM, or click Rewrite All Shots (LLM)... below to author {target_s2} fresh themed shots."
             )
         } else {
             format!(
-                "Shot list ready: 8 Stage 1 anchors + {current_s2} Stage 2 shots (use Tailor Shots to Theme for LLM-authored variants)."
+                "Shot list ready: 8 Stage 1 anchors + {current_s2} Stage 2 shots. Use Rewrite All Shots (LLM)... below to author fresh themed & concept-tailored shots."
             )
         };
+        let mut status_row = row()
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(8.0)
+            .child(
+                text(status_caption)
+                    .grow(1.0)
+                    .min_w(160.0)
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary)
+                    .wrap(),
+            );
+        if needs_build {
+            let resize_btn = char_secondary_btn(
+                "char-build-custom-shots",
+                format!("Resize to {target_s2} Slots (Defaults)"),
+                true,
+                t,
+                move |s| {
+                    mutate_char_cfg(s, &id_build_n, |c| {
+                        c.rebuild_stage2_for_count(target_s2);
+                    });
+                    s.status_text = format!(
+                        "Resized Stage 2 slot count to {target_s2} using default slots (no LLM rewrite; Stage 1 anchors and matching candidates preserved)."
+                    );
+                },
+            );
+            status_row = status_row.child(tip(
+                resize_btn,
+                tips,
+                "Add or trim Stage 2 default slots to match the slider count without calling Local LLM (preserves Stage 1 anchors and matching shot IDs). Use Rewrite All Shots (LLM)... below for a full theme & concept rewrite.",
+            ));
+        }
         let mut custom_card = col()
             .key("char-custom-shot-count-card")
             .w_full()
@@ -171,7 +174,7 @@ pub(super) fn render_identity_profile_section(
             .child(simple_slider_row(
                 "char-custom-shot-count",
                 "Stage 2 Shots",
-                "Target Stage 2 shot count (8–64). Curated presets fill slots 1–32 and deterministic diverse procedural slots fill 33–64.",
+                "Target Stage 2 shot count (8–64). Used directly by Rewrite All Shots (LLM)... or by Resize Slots (Defaults).",
                 target_s2 as f32,
                 8.0,
                 64.0,
@@ -189,27 +192,7 @@ pub(super) fn render_identity_profile_section(
                 },
                 None::<fn(&mut State)>,
             ))
-            .child(
-                row()
-                    .w_full()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(8.0)
-                    .child(
-                        text(status_caption)
-                            .grow(1.0)
-                            .min_w(160.0)
-                            .font(type_::MONO_CAPTION)
-                            .color(t.text_secondary)
-                            .wrap(),
-                    )
-                    .child(tip(
-                        build_btn,
-                        tips,
-                        "Resize Stage 2 to the target shot count using curated presets (1–32) + diverse procedural slots (33–64) without discarding Stage 1 anchors, existing edits, or generated candidates",
-                    )),
-            );
+            .child(status_row);
         if target_s2 > 48 {
             custom_card = custom_card.child(
                 text("Advisory: Above ~48 synthetic shots, use stricter identity curation (higher Min Score / Best-of-K) and expect automatic LoRA step scaling (1600–2200 steps) to prevent likeness dilution.")
@@ -221,6 +204,78 @@ pub(super) fn render_identity_profile_section(
         }
         pack_section = pack_section.child(custom_card);
     }
+
+    let id_tailor = id_base.to_owned();
+    let has_theme = !s.simple_tuning.char_theme_hint.text.trim().is_empty();
+    let has_concepts = !cfg.concept_tags.is_empty();
+    let can_tailor = local_llm_ready && (has_theme || has_concepts) && !gpu_busy;
+    let target_s2_for_rewrite = match cfg.pack_size {
+        CharacterPackSize::Compact12 => 12,
+        CharacterPackSize::Standard20 => 20,
+        CharacterPackSize::Comprehensive32 => 32,
+        CharacterPackSize::Custom => (cfg.custom_shot_count as usize).clamp(8, 64),
+    };
+    let rewrite_plan_hint = if !local_llm_ready {
+        "Enable Local LLM in System Config to rewrite all Stage 2 shots from scratch.".to_owned()
+    } else if !has_theme && !has_concepts {
+        "Enter a Scene Theme above (or add a Signature Concept Tag) to rewrite all Stage 2 shots from scratch with Local LLM.".to_owned()
+    } else if has_concepts {
+        format!(
+            "Authors {target_s2_for_rewrite} fresh Stage 2 shots from scratch tailored to your theme, traits & signature concepts (boosted Full-Body + Detail + contrast slots) after confirmation."
+        )
+    } else {
+        format!(
+            "Authors {target_s2_for_rewrite} fresh Stage 2 shots from scratch tailored to your theme & character traits (zero generic defaults) after confirmation."
+        )
+    };
+    let tailor_tip = if !local_llm_ready {
+        "Enable Local LLM in System Config to rewrite Stage 2 shots from scratch."
+    } else if !has_theme && !has_concepts {
+        "Enter a Scene Theme above or add a Signature Concept Tag before clicking Rewrite All Shots (LLM)..."
+    } else if gpu_busy {
+        "Disabled while another GPU task is running. Wait for it to finish or cancel it first."
+    } else {
+        "Opens a confirmation dialog, then uses Local LLM to author a completely fresh Stage 2 shot distribution from scratch tailored to your character, theme, and signature concept tags (no generic fallbacks)"
+    };
+    pack_section = pack_section
+        .child(simple_field_row(
+            "char-theme-hint",
+            "Scene Theme (LLM)",
+            "Optional genre or world theme (e.g. '1920s noir detective', 'cyberpunk courier', 'medieval ranger') — used by Rewrite All Shots (LLM)... to author brand-new Stage 2 scenes, lighting, and outfits from scratch",
+            &s.simple_tuning.char_theme_hint,
+            "e.g. cyberpunk neon courier, 1920s noir detective",
+            tips,
+            t,
+            |s| &mut s.simple_tuning.char_theme_hint,
+        ))
+        .child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .justify_between()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text(rewrite_plan_hint)
+                        .shrink()
+                        .min_w(0.0)
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary)
+                        .wrap(),
+                )
+                .child(tip(
+                    char_primary_btn(
+                        "char-tailor-shots",
+                        "Rewrite All Shots (LLM)...",
+                        can_tailor,
+                        t,
+                        accent,
+                        move |s| s.open_rewrite_character_shots_confirm(id_tailor.clone()),
+                    ),
+                    tips,
+                    tailor_tip,
+                )),
+        );
 
     form = form
         .child(hairline(t.separator))
@@ -419,72 +474,7 @@ pub(super) fn render_identity_profile_section(
             engine_pills,
             tips,
             t,
-        ))
-        .child(simple_field_row(
-            "char-theme-hint",
-            "Scene Theme (LLM)",
-            "Optional genre or world theme (e.g. '1920s noir detective', 'cyberpunk courier', 'medieval ranger') — click Tailor Shots below to rewrite Stage 2 scenes while preserving framing & yaw balance",
-            &s.simple_tuning.char_theme_hint,
-            "e.g. cyberpunk neon courier, 1920s noir detective",
-            tips,
-            t,
-            |s| &mut s.simple_tuning.char_theme_hint,
         ));
-
-    let id_tailor = id_base.to_owned();
-    let has_theme = !s.simple_tuning.char_theme_hint.text.trim().is_empty();
-    let can_tailor = local_llm_ready && has_theme && !gpu_busy;
-    let target_s2_for_rewrite = match cfg.pack_size {
-        CharacterPackSize::Compact12 => 12,
-        CharacterPackSize::Standard20 => 20,
-        CharacterPackSize::Comprehensive32 => 32,
-        CharacterPackSize::Custom => (cfg.custom_shot_count as usize).clamp(8, 64),
-    };
-    let rewrite_plan_hint = if cfg.concept_tags.is_empty() {
-        format!(
-            "Authors {target_s2_for_rewrite} fresh Stage 2 shots from scratch (zero generic defaults) with confirmation."
-        )
-    } else {
-        format!(
-            "Authors {target_s2_for_rewrite} fresh Stage 2 shots (incl. accessory detail + contrast slots) from scratch with confirmation."
-        )
-    };
-    let tailor_tip = if !local_llm_ready {
-        "Enable Local LLM in System Config to rewrite Stage 2 shots from scratch."
-    } else if !has_theme {
-        "Enter a Scene Theme above before clicking Rewrite All Shots (LLM)..."
-    } else if gpu_busy {
-        "Disabled while another GPU task is running. Wait for it to finish or cancel it first."
-    } else {
-        "Opens a confirmation dialog, then uses Local LLM to author a completely fresh Stage 2 shot distribution from scratch tailored to your character, theme, and signature concept tags (no generic fallbacks)"
-    };
-    form = form.child(
-        row()
-            .w_full()
-            .flex_wrap()
-            .justify_between()
-            .items_center()
-            .gap(8.0)
-            .child(
-                text(rewrite_plan_hint)
-                    .shrink()
-                    .min_w(0.0)
-                    .font(type_::MONO_CAPTION)
-                    .color(t.text_secondary)
-                    .wrap(),
-            )
-            .child(tip(
-                char_secondary_btn(
-                    "char-tailor-shots",
-                    "Rewrite All Shots (LLM)...",
-                    can_tailor,
-                    t,
-                    move |s| s.open_rewrite_character_shots_confirm(id_tailor.clone()),
-                ),
-                tips,
-                tailor_tip,
-            )),
-    );
 
     form
 }

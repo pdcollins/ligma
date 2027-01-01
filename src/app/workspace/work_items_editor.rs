@@ -361,7 +361,6 @@ impl State {
             ch.character_name = copy_name;
             ch.linked_lora_work_item_id = None;
             ch.output_folder_id = None;
-            ch.candidates.clear();
         }
         let select_config = !copy.adapter.capabilities(&copy.model_id).uses_prompt
             || copy.kind == WorkItemKind::CharacterDataset;
