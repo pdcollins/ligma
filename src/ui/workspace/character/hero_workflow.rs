@@ -127,6 +127,8 @@ pub(super) fn render_model_and_ip_adapter(
                 .key("char-ipa-toggle-row"),
             );
             if cfg.use_ip_adapter {
+                let id_ipa_def = id_base.to_owned();
+                let ipa_out_of_range = !(0.10..=1.20).contains(&cfg.ip_adapter_scale);
                 img2img_box = img2img_box.child(
                     simple_slider_row(
                         "char-ip-adapter-scale",
@@ -137,8 +139,8 @@ pub(super) fn render_model_and_ip_adapter(
                         1.20,
                         0.05,
                         false,
-                        false,
-                        false,
+                        (cfg.ip_adapter_scale - 0.65).abs() < 0.005 && !ipa_out_of_range,
+                        ipa_out_of_range,
                         "0.65".to_owned(),
                         tips,
                         t,
@@ -147,7 +149,9 @@ pub(super) fn render_model_and_ip_adapter(
                             let sc = ((v * 20.0).round() / 20.0).clamp(0.10, 1.20);
                             mutate_char_cfg(s, &id_ipa_scale, |c| c.ip_adapter_scale = sc);
                         },
-                        None::<fn(&mut State)>,
+                        Some(move |s: &mut State| {
+                            mutate_char_cfg(s, &id_ipa_def, |c| c.ip_adapter_scale = 0.65);
+                        }),
                     )
                     .key("char-ipa-scale-row"),
                 );

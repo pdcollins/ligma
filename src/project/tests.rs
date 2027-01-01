@@ -1455,7 +1455,7 @@ fn lora_train_config_presets_sanitize_and_preflight_validation() {
     wi.tuning.lora_train.learning_rate = 5.0;
     wi.tuning.lora_train.sanitize();
     assert_eq!(wi.tuning.lora_train.resolution % 16, 0);
-    assert_eq!(wi.tuning.lora_train.rank, 128);
+    assert_eq!(wi.tuning.lora_train.rank, 256);
     assert!(wi.tuning.lora_train.learning_rate <= 1e-2);
 
     // Selecting a FLUX.2-klein base vs distilled checkpoint preserves lora_train config & updates sample_steps.
@@ -2245,15 +2245,18 @@ fn story_work_item_schema_gap_fallbacks_and_1to1_character_updates() {
     story.tuning.story.prose =
         "Elena explores a storm-lit gothic manor filled with dread, fear, and anger.".to_owned();
     story.tuning.story.pack_size = CharacterPackSize::Custom;
-    story.tuning.story.custom_shot_count = 99;
+    story.tuning.story.custom_shot_count = 200;
     story.tuning.story.sanitize();
     assert_eq!(story.tuning.story.pack_size, CharacterPackSize::Custom);
-    assert_eq!(story.tuning.story.custom_shot_count, 64);
-    assert_eq!(story.tuning.story.target_stage2_shot_count(), 64);
-    story.tuning.story.custom_shot_count = 2;
+    assert_eq!(story.tuning.story.custom_shot_count, 128);
+    assert_eq!(story.tuning.story.target_stage2_shot_count(), 128);
+    story.tuning.story.custom_shot_count = 80;
     story.tuning.story.sanitize();
-    assert_eq!(story.tuning.story.custom_shot_count, 8);
-    assert_eq!(story.tuning.story.target_stage2_shot_count(), 8);
+    assert_eq!(story.tuning.story.custom_shot_count, 80);
+    story.tuning.story.custom_shot_count = 0;
+    story.tuning.story.sanitize();
+    assert_eq!(story.tuning.story.custom_shot_count, 1);
+    assert_eq!(story.tuning.story.target_stage2_shot_count(), 1);
     story.tuning.story.pack_size = CharacterPackSize::Compact12;
     story.tuning.story.domain_choice = StoryDomainChoice::Cinematic;
     story.tuning.story.outfit_policy = StoryOutfitPolicy::VaryOutfits;
@@ -2850,20 +2853,30 @@ fn custom_stage2_shot_count_procedural_generation_and_story_handoff() {
     assert_eq!(s2_40.first().unwrap().id, "s2-01");
     assert_eq!(s2_40.last().unwrap().id, "s2-40");
 
-    // 2. Max cap (64) produces 8 + 64 = 72 unique shots, and out-of-range counts clamp cleanly.
-    let shots_64 = build_default_shots_with_count(CharacterDomainPreset::Photorealistic, 99, false);
+    // 2. 64 produces 8 + 64 = 72 unique shots, and override bounds clamp cleanly to 1..=128.
+    let shots_64 = build_default_shots_with_count(CharacterDomainPreset::Photorealistic, 64, false);
     let s2_64: Vec<&CharacterShotSpec> = shots_64
         .iter()
         .filter(|s| s.stage == CharacterStage::Stage2Dataset)
         .collect();
     assert_eq!(s2_64.len(), 64);
 
-    let shots_min = build_default_shots_with_count(CharacterDomainPreset::Photorealistic, 2, false);
+    let shots_max =
+        build_default_shots_with_count(CharacterDomainPreset::Photorealistic, 200, false);
+    assert_eq!(
+        shots_max
+            .iter()
+            .filter(|s| s.stage == CharacterStage::Stage2Dataset)
+            .count(),
+        128
+    );
+
+    let shots_min = build_default_shots_with_count(CharacterDomainPreset::Photorealistic, 0, false);
     let s2_min_count = shots_min
         .iter()
         .filter(|s| s.stage == CharacterStage::Stage2Dataset)
         .count();
-    assert_eq!(s2_min_count, 8);
+    assert_eq!(s2_min_count, 1);
 
     let mut ids = BTreeSet::new();
     let mut seeds = BTreeSet::new();
@@ -3530,4 +3543,129 @@ fn character_multiconcept_skeleton_frontloaded_captions_and_secondary_triggers()
     assert_eq!(summary.secondary_triggers, vec![t1_tok, "vxk7r".to_owned()]);
     assert_eq!(summary.target_adapter, Some(ModelAdapter::Flux2KleinKv));
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn advanced_json_overrides_survive_sanitize_and_queue_without_slider_clamping() {
+    use crate::project::character_presets::plan_tailored_stage2_skeleton;
+    use crate::project::{
+        CharacterConceptTag, CharacterPackSize, CharacterRunMode, CharacterStage, InputRole,
+        ModelAdapter, Project, WorkInput, WorkItem,
+    };
+
+    // 1. Character Studio Advanced JSON overrides (K=10, min_identity_score=0.05, ip_adapter_scale=1.6,
+    //    2048px shot dims, target_coverage=0.0 manual-only, custom_shot_count=80 / 4).
+    let mut proj = Project::new("Override Preservation");
+    let mut ch = WorkItem::new_character_dataset("char-ov", "Elena Override");
+    ch.select_model(
+        "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
+        Some(ModelAdapter::Flux2KleinKv),
+    );
+    ch.inputs.push(WorkInput::AssetFile {
+        path: "assets/hero.png".to_owned(),
+        role: InputRole::Reference,
+    });
+    {
+        let cfg = &mut ch.tuning.character_dataset;
+        cfg.candidates_per_shot = 10;
+        cfg.min_identity_score = 0.05;
+        cfg.ip_adapter_scale = 1.6;
+        cfg.pack_size = CharacterPackSize::Custom;
+        cfg.custom_shot_count = 80;
+        cfg.concept_tags.push(CharacterConceptTag {
+            id: "tag-manual".to_owned(),
+            label: "Manual Ring".to_owned(),
+            trigger_token: "zqv9k".to_owned(),
+            target_coverage: 0.0,
+            ..Default::default()
+        });
+        if let Some(s2) = cfg
+            .shots
+            .iter_mut()
+            .find(|s| s.stage == CharacterStage::Stage2Dataset)
+        {
+            s2.width = 2048;
+            s2.height = 2048;
+        }
+        // Keep only 1 Stage 2 shot enabled so we can assert exact K=10 queue expansion.
+        let mut kept_one = false;
+        for s in &mut cfg.shots {
+            if s.stage == CharacterStage::Stage2Dataset {
+                if !kept_one {
+                    s.enabled = true;
+                    kept_one = true;
+                } else {
+                    s.enabled = false;
+                }
+            }
+        }
+        cfg.sanitize();
+        assert_eq!(cfg.candidates_per_shot, 10);
+        assert!((cfg.min_identity_score - 0.05).abs() < 1e-6);
+        assert!((cfg.ip_adapter_scale - 1.6).abs() < 1e-6);
+        assert_eq!(cfg.custom_shot_count, 80);
+        assert_eq!(cfg.concept_tags[0].target_coverage, 0.0);
+        let first_s2 = cfg
+            .shots
+            .iter()
+            .find(|s| s.stage == CharacterStage::Stage2Dataset)
+            .unwrap();
+        assert_eq!(first_s2.width, 2048);
+        assert_eq!(first_s2.height, 2048);
+
+        // target_coverage == 0.0 assigns 0 Stage 2 shots (manual-only) without panicking.
+        cfg.assign_concept_tags_to_shots();
+        assert!(
+            cfg.shots
+                .iter()
+                .filter(|s| s.stage == CharacterStage::Stage2Dataset)
+                .all(|s| !s.concept_tag_ids.contains(&"tag-manual".to_owned()))
+        );
+
+        // Both small (4) and large (80) custom shot counts work cleanly in tailored skeleton planner.
+        let tiny_skel = plan_tailored_stage2_skeleton(4, &cfg.concept_tags);
+        assert_eq!(tiny_skel.len(), 4);
+        let big_skel = plan_tailored_stage2_skeleton(80, &cfg.concept_tags);
+        assert_eq!(big_skel.len(), 80);
+    }
+    proj.work_items.push(ch);
+
+    // Enqueue Stage 2 -> must generate all K=10 candidates, NOT clamp back to 4!
+    let queued = proj
+        .enqueue_character_shots_with_active(
+            "char-ov",
+            &CharacterRunMode::Stage2Dataset,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    assert_eq!(queued.len(), 10);
+
+    // 2. LoRA Train Advanced JSON overrides survive sanitize().
+    let mut lora = WorkItem::new_lora_train("lora-ov", "LoRA Override");
+    lora.tuning.lora_train.resolution = 2048;
+    lora.tuning.lora_train.rank = 256;
+    lora.tuning.lora_train.alpha = 512;
+    lora.tuning.lora_train.batch_size = 16;
+    lora.tuning.lora_train.gradient_accumulation_steps = 32;
+    lora.tuning.lora_train.caption_dropout = 0.8;
+    lora.tuning.lora_train.sample_steps = 100;
+    lora.tuning.lora_train.sanitize();
+    assert_eq!(lora.tuning.lora_train.resolution, 2048);
+    assert_eq!(lora.tuning.lora_train.rank, 256);
+    assert_eq!(lora.tuning.lora_train.alpha, 512);
+    assert_eq!(lora.tuning.lora_train.batch_size, 16);
+    assert_eq!(lora.tuning.lora_train.gradient_accumulation_steps, 32);
+    assert!((lora.tuning.lora_train.caption_dropout - 0.8).abs() < 1e-6);
+    assert_eq!(lora.tuning.lora_train.sample_steps, 100);
+
+    // 3. Image `num_images_per_prompt > 16` survives SimpleTuningEdits roundtrip.
+    let mut img = WorkItem::new_image("img-ov", "Batch Override");
+    img.select_model(
+        "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
+        Some(ModelAdapter::Flux2KleinKv),
+    );
+    img.tuning.num_images_per_prompt = 24;
+    let mut edits = crate::SimpleTuningEdits::from_item(&img);
+    edits.apply_to(&mut img).unwrap();
+    assert_eq!(img.tuning.num_images_per_prompt, 24);
 }

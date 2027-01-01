@@ -309,7 +309,10 @@ pub(super) fn render_stage2_section(
                                 };
                                 c.pack_size = CharacterPackSize::Custom;
                                 c.shots.push(spec);
-                                c.custom_shot_count = (c.stage2_shot_count() as u32).clamp(8, 64);
+                                c.custom_shot_count = (c.stage2_shot_count() as u32).clamp(
+                                    crate::project::character_presets::MIN_STAGE2_SHOT_COUNT_OVERRIDE as u32,
+                                    crate::project::character_presets::MAX_STAGE2_SHOT_COUNT_OVERRIDE as u32,
+                                );
                             });
                         }),
                         tips,

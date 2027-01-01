@@ -5,11 +5,17 @@ use super::character_dataset::{
     CharacterStage,
 };
 
-/// Minimum configurable Stage 2 dataset shot count.
+/// Minimum configurable Stage 2 dataset shot count in the Simple UI slider.
 pub const MIN_STAGE2_SHOT_COUNT: usize = 8;
-/// Maximum configurable Stage 2 dataset shot count (beyond ~60 synthetic shots, likeness dilution
-/// and diminishing returns outweigh additional pose variety).
+/// Maximum configurable Stage 2 dataset shot count in the Simple UI slider (beyond ~60 synthetic
+/// shots, likeness dilution and diminishing returns outweigh additional pose variety).
 pub const MAX_STAGE2_SHOT_COUNT: usize = 64;
+/// Hard safety bounds for Advanced JSON `custom_shot_count` overrides.
+pub const MIN_STAGE2_SHOT_COUNT_OVERRIDE: usize = 1;
+pub const MAX_STAGE2_SHOT_COUNT_OVERRIDE: usize = 128;
+/// Maximum `candidates_per_shot` (Best-of-K) allowed in the Simple UI slider vs. Advanced JSON.
+pub const SIMPLE_MAX_CANDIDATES_PER_SHOT: u32 = 8;
+pub const MAX_CANDIDATES_PER_SHOT: u32 = 32;
 /// Default Stage 2 shot count when `CharacterPackSize::Custom` is selected.
 pub const DEFAULT_CUSTOM_STAGE2_SHOTS: u32 = 40;
 
@@ -981,7 +987,10 @@ pub fn build_default_shots_with_count(
     stage2_count: usize,
     _keep_signature_outfit: bool,
 ) -> Vec<CharacterShotSpec> {
-    let clamped = stage2_count.clamp(MIN_STAGE2_SHOT_COUNT, MAX_STAGE2_SHOT_COUNT);
+    let clamped = stage2_count.clamp(
+        MIN_STAGE2_SHOT_COUNT_OVERRIDE,
+        MAX_STAGE2_SHOT_COUNT_OVERRIDE,
+    );
     let mut shots: Vec<CharacterShotSpec> = STAGE1_ANCHORS.iter().map(blueprint_to_spec).collect();
     let curated = clamped.min(STAGE2_BLUEPRINTS.len());
     shots.extend(
@@ -1026,15 +1035,18 @@ pub fn plan_tailored_stage2_skeleton(
     use super::character_dataset::{ConceptCategory, ConceptVisibilityScope};
     use std::collections::BTreeSet;
 
-    let total = stage2_count.clamp(MIN_STAGE2_SHOT_COUNT, MAX_STAGE2_SHOT_COUNT);
+    let total = stage2_count.clamp(
+        MIN_STAGE2_SHOT_COUNT_OVERRIDE,
+        MAX_STAGE2_SHOT_COUNT_OVERRIDE,
+    );
     let has_fullbody_tag = concept_tags.iter().any(|t| {
         t.scope == ConceptVisibilityScope::FullBody || t.category() == ConceptCategory::Footwear
     });
 
     // 1. Reserve dedicated `AccessoryDetail` shots for configured concept tags (capped so
-    //    core character face/body diversity stays dominant).
+    //    core character face/body diversity stays dominant, and always leaving >= 1 main shot).
     let mut detail_slots: Vec<(String, &'static str, u32, u32)> = Vec::new();
-    let max_details = (total / 4).clamp(2, 6);
+    let max_details = (total / 4).clamp(2, 6).min(total.saturating_sub(1));
     for tag in concept_tags {
         if detail_slots.len() >= max_details {
             break;
@@ -1216,8 +1228,11 @@ pub fn plan_tailored_stage2_skeleton(
         if n_elig == 0 {
             continue;
         }
-        let want = ((n_elig as f32 * tag.target_coverage.clamp(0.25, 1.0)).round() as usize)
-            .clamp(1, n_elig);
+        let cov = tag.target_coverage.clamp(0.0, 1.0);
+        if cov <= 0.0 {
+            continue;
+        }
+        let want = ((n_elig as f32 * cov).round() as usize).clamp(1, n_elig);
         let mut chosen: BTreeSet<usize> = BTreeSet::new();
         if want == n_elig {
             chosen.extend(eligible.iter().copied());

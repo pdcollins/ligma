@@ -1310,7 +1310,10 @@ impl State {
             project::CharacterPackSize::Compact12 => 12,
             project::CharacterPackSize::Standard20 => 20,
             project::CharacterPackSize::Comprehensive32 => 32,
-            project::CharacterPackSize::Custom => (ch.custom_shot_count as usize).clamp(8, 64),
+            project::CharacterPackSize::Custom => (ch.custom_shot_count as usize).clamp(
+                project::character_presets::MIN_STAGE2_SHOT_COUNT_OVERRIDE,
+                project::character_presets::MAX_STAGE2_SHOT_COUNT_OVERRIDE,
+            ),
         };
         let existing_stage2_candidates: usize = ch
             .shots
@@ -1385,7 +1388,10 @@ impl State {
                 project::CharacterPackSize::Compact12 => 12,
                 project::CharacterPackSize::Standard20 => 20,
                 project::CharacterPackSize::Comprehensive32 => 32,
-                project::CharacterPackSize::Custom => (ch.custom_shot_count as usize).clamp(8, 64),
+                project::CharacterPackSize::Custom => (ch.custom_shot_count as usize).clamp(
+                    project::character_presets::MIN_STAGE2_SHOT_COUNT_OVERRIDE,
+                    project::character_presets::MAX_STAGE2_SHOT_COUNT_OVERRIDE,
+                ),
             };
             let skeleton = project::character_presets::plan_tailored_stage2_skeleton(
                 target_count,

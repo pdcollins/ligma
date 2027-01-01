@@ -682,7 +682,10 @@ impl State {
                                 let s2_count = wi.tuning.character_dataset.stage2_shot_count();
                                 if s2_count > 0 {
                                     wi.tuning.character_dataset.custom_shot_count =
-                                        (s2_count as u32).clamp(8, 64);
+                                        (s2_count as u32).clamp(
+                                            crate::project::character_presets::MIN_STAGE2_SHOT_COUNT_OVERRIDE as u32,
+                                            crate::project::character_presets::MAX_STAGE2_SHOT_COUNT_OVERRIDE as u32,
+                                        );
                                 }
                                 wi.tuning.character_dataset.sanitize();
                             }

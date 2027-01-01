@@ -12,10 +12,7 @@ use super::character_dataset::{
     CharacterConceptTag, CharacterDatasetConfig, CharacterDomainPreset, CharacterPackSize,
     CharacterShotSpec, CharacterStage,
 };
-use super::character_presets::{
-    DEFAULT_CUSTOM_STAGE2_SHOTS, MAX_STAGE2_SHOT_COUNT, MIN_STAGE2_SHOT_COUNT,
-    build_default_shots_with_count,
-};
+use super::character_presets::{DEFAULT_CUSTOM_STAGE2_SHOTS, build_default_shots_with_count};
 
 fn default_story_custom_shot_count() -> u32 {
     DEFAULT_CUSTOM_STAGE2_SHOTS
@@ -268,15 +265,18 @@ impl StoryConfig {
             CharacterPackSize::Compact12 => 12,
             CharacterPackSize::Standard20 => 20,
             CharacterPackSize::Comprehensive32 => 32,
-            CharacterPackSize::Custom => (self.custom_shot_count as usize)
-                .clamp(MIN_STAGE2_SHOT_COUNT, MAX_STAGE2_SHOT_COUNT),
+            CharacterPackSize::Custom => (self.custom_shot_count as usize).clamp(
+                super::character_presets::MIN_STAGE2_SHOT_COUNT_OVERRIDE,
+                super::character_presets::MAX_STAGE2_SHOT_COUNT_OVERRIDE,
+            ),
         }
     }
 
     pub fn sanitize(&mut self) {
-        self.custom_shot_count = self
-            .custom_shot_count
-            .clamp(MIN_STAGE2_SHOT_COUNT as u32, MAX_STAGE2_SHOT_COUNT as u32);
+        self.custom_shot_count = self.custom_shot_count.clamp(
+            super::character_presets::MIN_STAGE2_SHOT_COUNT_OVERRIDE as u32,
+            super::character_presets::MAX_STAGE2_SHOT_COUNT_OVERRIDE as u32,
+        );
     }
 
     pub fn word_count(&self) -> usize {

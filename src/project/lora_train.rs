@@ -509,10 +509,10 @@ impl LoraTrainConfig {
 
     /// Clamps all numeric bounds to safe ranges and snaps resolution to a 16 px grid.
     pub fn sanitize(&mut self) {
-        let snapped_res = ((self.resolution.clamp(256, 1536) + 8) / 16) * 16;
-        self.resolution = snapped_res.clamp(256, 1536);
-        self.rank = self.rank.clamp(4, 128);
-        self.alpha = self.alpha.clamp(1, 256);
+        let snapped_res = ((self.resolution.clamp(256, 4096) + 8) / 16) * 16;
+        self.resolution = snapped_res.clamp(256, 4096);
+        self.rank = self.rank.clamp(1, 256);
+        self.alpha = self.alpha.clamp(1, 512);
         self.steps = self.steps.clamp(10, 20_000);
         if !self.learning_rate.is_finite() {
             self.learning_rate = 1e-4;
@@ -520,12 +520,12 @@ impl LoraTrainConfig {
             self.learning_rate = self.learning_rate.clamp(1e-6, 1e-2);
         }
         self.warmup_steps = self.warmup_steps.min(self.steps / 2);
-        self.batch_size = self.batch_size.clamp(1, 8);
-        self.gradient_accumulation_steps = self.gradient_accumulation_steps.clamp(1, 16);
+        self.batch_size = self.batch_size.clamp(1, 64);
+        self.gradient_accumulation_steps = self.gradient_accumulation_steps.clamp(1, 64);
         if !self.caption_dropout.is_finite() {
             self.caption_dropout = 0.05;
         } else {
-            self.caption_dropout = self.caption_dropout.clamp(0.0, 0.5);
+            self.caption_dropout = self.caption_dropout.clamp(0.0, 1.0);
         }
         if !self.weight_decay.is_finite() {
             self.weight_decay = 0.01;
@@ -539,7 +539,7 @@ impl LoraTrainConfig {
         }
         self.save_every_steps = self.save_every_steps.min(self.steps);
         self.sample_every_steps = self.sample_every_steps.min(self.steps);
-        self.sample_steps = self.sample_steps.clamp(1, 60);
+        self.sample_steps = self.sample_steps.clamp(1, 150);
         let mut clean_sec: Vec<String> = Vec::new();
         for s in &self.secondary_triggers {
             let trimmed = s.trim();

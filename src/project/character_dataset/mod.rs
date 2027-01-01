@@ -8,8 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::character_presets::{
-    DEFAULT_CUSTOM_STAGE2_SHOTS, MAX_STAGE2_SHOT_COUNT, MIN_STAGE2_SHOT_COUNT, build_default_shots,
-    build_default_shots_with_count,
+    DEFAULT_CUSTOM_STAGE2_SHOTS, build_default_shots, build_default_shots_with_count,
 };
 use super::{ModelAdapter, WorkInput};
 
@@ -517,7 +516,7 @@ impl CharacterConceptTag {
         if !self.target_coverage.is_finite() {
             self.target_coverage = 0.75;
         } else {
-            self.target_coverage = self.target_coverage.clamp(0.25, 1.0);
+            self.target_coverage = self.target_coverage.clamp(0.0, 1.0);
         }
     }
 }
@@ -1664,7 +1663,10 @@ impl CharacterDatasetConfig {
     /// Non-destructive: preserves existing Stage 1 anchors, edits for shared shot IDs,
     /// generated candidates, and manual curation locks, and redistributes `concept_tags`.
     pub fn rebuild_stage2_for_count(&mut self, count: usize) {
-        let clamped = count.clamp(MIN_STAGE2_SHOT_COUNT, MAX_STAGE2_SHOT_COUNT);
+        let clamped = count.clamp(
+            super::character_presets::MIN_STAGE2_SHOT_COUNT_OVERRIDE,
+            super::character_presets::MAX_STAGE2_SHOT_COUNT_OVERRIDE,
+        );
         self.pack_size = CharacterPackSize::Custom;
         self.custom_shot_count = clamped as u32;
         let existing_by_id: BTreeMap<String, CharacterShotSpec> = self
@@ -1857,8 +1859,11 @@ impl CharacterDatasetConfig {
             if total == 0 {
                 continue;
             }
-            let want = ((total as f32 * tag.target_coverage.clamp(0.25, 1.0)).round() as usize)
-                .clamp(1, total);
+            let cov = tag.target_coverage.clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+            let want = ((total as f32 * cov).round() as usize).clamp(1, total);
             // Distribute evenly across eligible indices (maximizes yaw/angle spread).
             let mut chosen: BTreeSet<usize> = BTreeSet::new();
             if want == total {
@@ -1998,19 +2003,22 @@ impl CharacterDatasetConfig {
     }
 
     pub fn sanitize(&mut self) {
-        self.custom_shot_count = self
-            .custom_shot_count
-            .clamp(MIN_STAGE2_SHOT_COUNT as u32, MAX_STAGE2_SHOT_COUNT as u32);
-        self.candidates_per_shot = self.candidates_per_shot.clamp(1, 4);
+        self.custom_shot_count = self.custom_shot_count.clamp(
+            super::character_presets::MIN_STAGE2_SHOT_COUNT_OVERRIDE as u32,
+            super::character_presets::MAX_STAGE2_SHOT_COUNT_OVERRIDE as u32,
+        );
+        self.candidates_per_shot = self
+            .candidates_per_shot
+            .clamp(1, super::character_presets::MAX_CANDIDATES_PER_SHOT);
         if !self.min_identity_score.is_finite() {
             self.min_identity_score = 0.42;
         } else {
-            self.min_identity_score = self.min_identity_score.clamp(0.15, 0.90);
+            self.min_identity_score = self.min_identity_score.clamp(0.0, 1.0);
         }
         if !self.ip_adapter_scale.is_finite() {
             self.ip_adapter_scale = 0.65;
         } else {
-            self.ip_adapter_scale = self.ip_adapter_scale.clamp(0.10, 1.20);
+            self.ip_adapter_scale = self.ip_adapter_scale.clamp(0.0, 2.0);
         }
         let mut reserved: BTreeSet<String> = self
             .shots
@@ -2020,8 +2028,8 @@ impl CharacterDatasetConfig {
             .collect();
         let mut seen: BTreeSet<String> = BTreeSet::new();
         for shot in &mut self.shots {
-            shot.width = ((shot.width.clamp(512, 1536) + 8) / 16) * 16;
-            shot.height = ((shot.height.clamp(512, 1536) + 8) / 16) * 16;
+            shot.width = ((shot.width.clamp(256, 4096) + 8) / 16) * 16;
+            shot.height = ((shot.height.clamp(256, 4096) + 8) / 16) * 16;
             let trimmed = shot.id.trim().to_owned();
             if trimmed.is_empty() || !seen.insert(trimmed.clone()) {
                 let unique = if trimmed.is_empty() || trimmed.starts_with("s2-custom-") {

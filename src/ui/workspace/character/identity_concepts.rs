@@ -109,9 +109,16 @@ pub(super) fn render_identity_profile_section(
         ));
 
     if cfg.pack_size == CharacterPackSize::Custom {
-        let target_s2 = cfg.custom_shot_count.clamp(8, 64) as usize;
+        let target_s2 = (cfg.custom_shot_count as usize).clamp(
+            crate::project::character_presets::MIN_STAGE2_SHOT_COUNT_OVERRIDE,
+            crate::project::character_presets::MAX_STAGE2_SHOT_COUNT_OVERRIDE,
+        );
         let current_s2 = cfg.stage2_shot_count();
         let needs_build = current_s2 != target_s2;
+        let id_custom_def = id_base.to_owned();
+        let custom_out_of_range = !(crate::project::character_presets::MIN_STAGE2_SHOT_COUNT
+            ..=crate::project::character_presets::MAX_STAGE2_SHOT_COUNT)
+            .contains(&target_s2);
         let status_caption = if needs_build {
             format!(
                 "Current list has {current_s2} Stage 2 shot(s). Click Resize to add/trim default slots without LLM, or click Rewrite All Shots (LLM)... below to author {target_s2} fresh themed shots."
@@ -174,14 +181,14 @@ pub(super) fn render_identity_profile_section(
             .child(simple_slider_row(
                 "char-custom-shot-count",
                 "Stage 2 Shots",
-                "Target Stage 2 shot count (8–64). Used directly by Rewrite All Shots (LLM)... or by Resize Slots (Defaults).",
+                "Target Stage 2 shot count (8–64 in Simple mode, up to 128 in Advanced JSON). Used directly by Rewrite All Shots (LLM)... or by Resize Slots (Defaults).",
                 target_s2 as f32,
                 8.0,
                 64.0,
                 2.0,
                 true,
-                false,
-                false,
+                target_s2 == 40 && !custom_out_of_range,
+                custom_out_of_range,
                 "40".to_owned(),
                 tips,
                 t,
@@ -190,7 +197,9 @@ pub(super) fn render_identity_profile_section(
                     let n = v.round().clamp(8.0, 64.0) as u32;
                     mutate_char_cfg(s, &id_custom_n, |c| c.custom_shot_count = n);
                 },
-                None::<fn(&mut State)>,
+                Some(move |s: &mut State| {
+                    mutate_char_cfg(s, &id_custom_def, |c| c.custom_shot_count = 40);
+                }),
             ))
             .child(status_row);
         if target_s2 > 48 {
@@ -213,7 +222,10 @@ pub(super) fn render_identity_profile_section(
         CharacterPackSize::Compact12 => 12,
         CharacterPackSize::Standard20 => 20,
         CharacterPackSize::Comprehensive32 => 32,
-        CharacterPackSize::Custom => (cfg.custom_shot_count as usize).clamp(8, 64),
+        CharacterPackSize::Custom => (cfg.custom_shot_count as usize).clamp(
+            crate::project::character_presets::MIN_STAGE2_SHOT_COUNT_OVERRIDE,
+            crate::project::character_presets::MAX_STAGE2_SHOT_COUNT_OVERRIDE,
+        ),
     };
     let rewrite_plan_hint = if !local_llm_ready {
         "Enable Local LLM in System Config to rewrite all Stage 2 shots from scratch.".to_owned()
@@ -408,51 +420,67 @@ pub(super) fn render_identity_profile_section(
                 });
             },
         ))
-        .child(simple_slider_row(
-            "char-candidates-k",
-            "Candidates / Shot (K)",
-            "Generate K random seeds per Stage 2 shot and auto-select the highest identity-match candidate (Best-of-K curation)",
-            cfg.candidates_per_shot as f32,
-            1.0,
-            4.0,
-            1.0,
-            true,
-            false,
-            false,
-            "1".to_owned(),
-            tips,
-            t,
-            accent,
-            move |s, v| {
-                let k = v.round().clamp(1.0, 4.0) as u32;
-                mutate_char_cfg(s, &id_k, |c| c.candidates_per_shot = k);
-            },
-            None::<fn(&mut State)>,
-        ))
-        .child(simple_slider_row(
-            "char-min-id-score",
-            "Min Identity Score",
-            "Minimum similarity score required for automatic LoRA inclusion on unlocked shots (side profiles automatically relax by -0.10; manual picks are preserved)",
-            cfg.min_identity_score,
-            0.15,
-            0.90,
-            0.02,
-            false,
-            false,
-            !(0.15..=0.90).contains(&cfg.min_identity_score),
-            "0.42".to_owned(),
-            tips,
-            t,
-            accent,
-            move |s, v| {
-                let thresh = ((v * 50.0).round() / 50.0).clamp(0.15, 0.90);
-                mutate_char_cfg(s, &id_thresh, |c| {
-                    c.min_identity_score = thresh;
-                    c.apply_best_of_k_selection();
-                });
-            },
-            None::<fn(&mut State)>,
-        ))
+        .child({
+            let id_k_def = id_base.to_owned();
+            let k_max = crate::project::character_presets::SIMPLE_MAX_CANDIDATES_PER_SHOT;
+            let k_out_of_range = !(1..=k_max).contains(&cfg.candidates_per_shot);
+            simple_slider_row(
+                "char-candidates-k",
+                "Candidates / Shot (K)",
+                "Generate K random seeds per Stage 2 shot and auto-select the highest identity-match candidate (Best-of-K curation; 1–8 in Simple mode, up to 32 in Advanced JSON)",
+                cfg.candidates_per_shot as f32,
+                1.0,
+                k_max as f32,
+                1.0,
+                true,
+                cfg.candidates_per_shot == 1 && !k_out_of_range,
+                k_out_of_range,
+                "1".to_owned(),
+                tips,
+                t,
+                accent,
+                move |s, v| {
+                    let k = v.round().clamp(1.0, k_max as f32) as u32;
+                    mutate_char_cfg(s, &id_k, |c| c.candidates_per_shot = k);
+                },
+                Some(move |s: &mut State| {
+                    mutate_char_cfg(s, &id_k_def, |c| c.candidates_per_shot = 1);
+                }),
+            )
+        })
+        .child({
+            let id_thresh_def = id_base.to_owned();
+            let thresh_out_of_range = !(0.15..=0.90).contains(&cfg.min_identity_score);
+            simple_slider_row(
+                "char-min-id-score",
+                "Min Identity Score",
+                "Minimum similarity score required for automatic LoRA inclusion on unlocked shots (side profiles automatically relax by -0.10; manual picks are preserved)",
+                cfg.min_identity_score,
+                0.15,
+                0.90,
+                0.02,
+                false,
+                (cfg.min_identity_score - 0.42).abs() < 0.005 && !thresh_out_of_range,
+                thresh_out_of_range,
+                "0.42".to_owned(),
+                tips,
+                t,
+                accent,
+                move |s, v| {
+                    let thresh = ((v * 50.0).round() / 50.0).clamp(0.15, 0.90);
+                    mutate_char_cfg(s, &id_thresh, |c| {
+                        c.min_identity_score = thresh;
+                        c.apply_best_of_k_selection();
+                    });
+                },
+                Some(move |s: &mut State| {
+                    mutate_char_cfg(s, &id_thresh_def, |c| {
+                        c.min_identity_score = 0.42;
+                        c.apply_best_of_k_selection();
+                    });
+                }),
+            )
+        })
         .child(simple_toggle_row(
             "char-auto-score",
             "char-auto-score-knob",
@@ -946,34 +974,48 @@ pub(super) fn render_concept_tags_card(
                         tips,
                         t,
                     ))
-                    .child(simple_slider_row(
-                        &format!("char-tag-cov-{tag_id}"),
-                        "Stage 2 Coverage",
-                        "Fraction of eligible Stage 2 shots tagged with this concept (keep below 100% so untagged contrast shots prevent bleed into the main character trigger)",
-                        (tag.target_coverage * 100.0).round(),
-                        25.0,
-                        100.0,
-                        5.0,
-                        true,
-                        false,
-                        false,
-                        "75%".to_owned(),
-                        tips,
-                        t,
-                        accent,
-                        move |s, v| {
-                            let frac = (v / 100.0).clamp(0.25, 1.0);
-                            mutate_char_cfg(s, &id_cov, |c| {
-                                if let Some(tg) =
-                                    c.concept_tags.iter_mut().find(|x| x.id == tid_cov)
-                                {
-                                    tg.target_coverage = frac;
-                                    c.plan_needs_rebuild = true;
-                                }
-                            });
-                        },
-                        None::<fn(&mut State)>,
-                    ))
+                    .child({
+                        let id_cov_def = id_base.to_owned();
+                        let tid_cov_def = tag_id.clone();
+                        let cov_out_of_range = !(0.25..=1.0).contains(&tag.target_coverage);
+                        simple_slider_row(
+                            &format!("char-tag-cov-{tag_id}"),
+                            "Stage 2 Coverage",
+                            "Fraction of eligible Stage 2 shots tagged with this concept (keep below 100% so untagged contrast shots prevent bleed into the main character trigger; 0% allowed in Advanced JSON for manual-only tagging)",
+                            (tag.target_coverage * 100.0).round(),
+                            25.0,
+                            100.0,
+                            5.0,
+                            true,
+                            (tag.target_coverage - 0.75).abs() < 0.005 && !cov_out_of_range,
+                            cov_out_of_range,
+                            "75%".to_owned(),
+                            tips,
+                            t,
+                            accent,
+                            move |s, v| {
+                                let frac = (v / 100.0).clamp(0.25, 1.0);
+                                mutate_char_cfg(s, &id_cov, |c| {
+                                    if let Some(tg) =
+                                        c.concept_tags.iter_mut().find(|x| x.id == tid_cov)
+                                    {
+                                        tg.target_coverage = frac;
+                                        c.plan_needs_rebuild = true;
+                                    }
+                                });
+                            },
+                            Some(move |s: &mut State| {
+                                mutate_char_cfg(s, &id_cov_def, |c| {
+                                    if let Some(tg) =
+                                        c.concept_tags.iter_mut().find(|x| x.id == tid_cov_def)
+                                    {
+                                        tg.target_coverage = 0.75;
+                                        c.plan_needs_rebuild = true;
+                                    }
+                                });
+                            }),
+                        )
+                    })
                     .child(tip(
                         row()
                             .key(format!("char-tag-s1-row-{tag_id}"))

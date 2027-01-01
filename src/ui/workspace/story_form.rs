@@ -278,6 +278,10 @@ pub(super) fn simple_story_view(s: &State, item_id: &str, t: Theme, accent: Colo
     if eff_pack == CharacterPackSize::Custom {
         let target_s2 = cfg.target_stage2_shot_count();
         let chunks = target_s2.div_ceil(8);
+        let id_custom_def = id_base.to_owned();
+        let story_count_out_of_range = !(crate::project::character_presets::MIN_STAGE2_SHOT_COUNT
+            ..=crate::project::character_presets::MAX_STAGE2_SHOT_COUNT)
+            .contains(&target_s2);
         let mut custom_card = col()
             .key("story-custom-shot-count-card")
             .w_full()
@@ -289,14 +293,14 @@ pub(super) fn simple_story_view(s: &State, item_id: &str, t: Theme, accent: Colo
             .child(simple_slider_row(
                 "story-custom-shot-count",
                 "Stage 2 Shots",
-                "Number of story-tailored Stage 2 shots the Local LLM will synthesize in chunks of 8 (8–64, plus 8 canonical Stage 1 studio anchors).",
+                "Number of story-tailored Stage 2 shots the Local LLM will synthesize in chunks of 8 (8–64 in Simple mode, up to 128 in Advanced JSON, plus 8 canonical Stage 1 studio anchors).",
                 target_s2 as f32,
                 8.0,
                 64.0,
                 2.0,
                 true,
-                false,
-                false,
+                target_s2 == 40 && !story_count_out_of_range,
+                story_count_out_of_range,
                 "40".to_owned(),
                 tips,
                 t,
@@ -305,7 +309,9 @@ pub(super) fn simple_story_view(s: &State, item_id: &str, t: Theme, accent: Colo
                     let n = v.round().clamp(8.0, 64.0) as u32;
                     mutate_story_cfg(s, &id_custom_n, |c| c.custom_shot_count = n);
                 },
-                None::<fn(&mut State)>,
+                Some(move |s: &mut State| {
+                    mutate_story_cfg(s, &id_custom_def, |c| c.custom_shot_count = 40);
+                }),
             ))
             .child(
                 text(format!(

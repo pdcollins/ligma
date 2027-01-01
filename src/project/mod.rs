@@ -1785,7 +1785,7 @@ impl Project {
                 );
                 grid_item.tuning.extra.insert(
                     "ip_adapter_scale".to_owned(),
-                    serde_json::json!(cfg.ip_adapter_scale.clamp(0.10, 1.20)),
+                    serde_json::json!(cfg.ip_adapter_scale.clamp(0.0, 2.0)),
                 );
             }
             grid_item.output_path = format!(
@@ -1846,7 +1846,9 @@ impl Project {
 
         let stage2_k = match mode {
             CharacterRunMode::SingleShot { .. } | CharacterRunMode::Stage1Anchors => 1usize,
-            _ => cfg.candidates_per_shot.clamp(1, 4) as usize,
+            _ => cfg
+                .candidates_per_shot
+                .clamp(1, character_presets::MAX_CANDIDATES_PER_SHOT) as usize,
         };
         let reroll = matches!(
             mode,
@@ -2104,7 +2106,7 @@ impl Project {
                     );
                     step_item.tuning.extra.insert(
                         "ip_adapter_scale".to_owned(),
-                        serde_json::json!(cfg.ip_adapter_scale.clamp(0.10, 1.20)),
+                        serde_json::json!(cfg.ip_adapter_scale.clamp(0.0, 2.0)),
                     );
                 }
                 step_item.output_path = format!(

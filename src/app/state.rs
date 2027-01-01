@@ -601,7 +601,7 @@ impl SimpleTuningEdits {
                 .trim()
                 .parse::<u32>()
                 .ok()
-                .map(|v| v.clamp(1, 16))
+                .map(|v| v.max(1))
                 != Some(item.tuning.num_images_per_prompt)
         {
             return false;
@@ -772,7 +772,7 @@ impl SimpleTuningEdits {
                 .trim()
                 .parse::<u32>()
                 .map_err(|_| "Num images must be a positive integer".to_owned())?
-                .clamp(1, 16);
+                .max(1);
         }
         if caps.uses_lora_weights && !self.lora_triggers.is_empty() {
             let mut list = item.tuning.effective_loras();
