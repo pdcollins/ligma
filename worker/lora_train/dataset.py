@@ -100,9 +100,30 @@ def resolve_sample_caption(
     if low.startswith("reference ") and ":" in caption[:20]:
         caption = caption.split(":", 1)[1].strip()
 
-    # For non-custom presets, make sure the trigger word is actually present so the LoRA learns it.
+    # For non-custom presets, make sure a trigger word is present so the LoRA learns it.
+    # If the caption already carries one of the LoRA's secondary concept triggers (e.g. a
+    # standalone close-up product photo of signature footwear), do NOT prepend the primary
+    # character trigger onto it so the character identity never bleeds onto disembodied objects.
+    raw_sec = lora_cfg.get("secondary_triggers")
+    sec_triggers: list[str] = []
+    if isinstance(raw_sec, list):
+        for s in raw_sec:
+            if not isinstance(s, str):
+                continue
+            low_s = s.strip().lower()
+            if not low_s:
+                continue
+            sec_triggers.append(low_s)
+            for prefix in ("wearing ", "dressed in ", "sporting ", "carrying ", "holding "):
+                if low_s.startswith(prefix):
+                    stripped = low_s[len(prefix) :].strip()
+                    if stripped:
+                        sec_triggers.append(stripped)
+                    break
+    cap_low = caption.lower()
+    has_secondary = any(st in cap_low for st in sec_triggers)
     tw = str(lora_cfg.get("trigger_word") or "").strip()
-    if phrase and tw and tw.lower() not in caption.lower() and preset != "custom":
+    if phrase and tw and tw.lower() not in cap_low and not has_secondary and preset != "custom":
         if preset == "style":
             caption = f"{caption}, in {phrase}"
         else:

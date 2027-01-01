@@ -507,6 +507,8 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 target: None,
                 trigger_word: Some("watercolor ink".to_owned()),
                 auto_apply_trigger: true,
+                secondary_triggers: Vec::new(),
+                active_secondary_triggers: Vec::new(),
             }];
         }
         s.active_project = Some(ProjectHandle {
@@ -1479,6 +1481,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 base_model: Some("black-forest-labs/FLUX.2-klein-base-9B".to_owned()),
                 architecture: Some("flux2-klein-9b".to_owned()),
                 trigger_word: Some("elena9k woman".to_owned()),
+                secondary_triggers: vec!["zqv9k".to_owned()],
                 rank: Some(16),
                 alpha: Some(16),
                 preset: Some("character".to_owned()),
@@ -1518,15 +1521,16 @@ pub(crate) const SCENES: &[SceneEntry] = &[
             "dark timber wainscoting, mullioned window, brass wall sconce".to_owned();
         cfg.concept_tags.push(crate::project::CharacterConceptTag {
             id: "tag-coat".to_owned(),
-            trigger_token: "elena9k_coat".to_owned(),
+            trigger_token: "zqv9k".to_owned(),
             label: "Waxed Field Coat".to_owned(),
             visual_description:
                 "weathered dark-green waxed field coat with brass snaps over a charcoal cable-knit turtleneck".to_owned(),
-            caption_phrase: "wearing elena9k_coat".to_owned(),
+            caption_phrase: "wearing zqv9k".to_owned(),
             scope: crate::project::ConceptVisibilityScope::HeadAndUp,
             target_coverage: 0.75,
             anchor_in_stage1: true,
             reference_input: None,
+            include_ref_in_lora: true,
         });
         cfg.candidates_per_shot = 2;
         let stage1_scores = [

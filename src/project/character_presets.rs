@@ -1010,3 +1010,298 @@ pub fn build_default_shots(
     };
     build_default_shots_with_count(domain, count, keep_signature_outfit)
 }
+
+/// Plans a brand-new, empty structural Stage 2 shot skeleton tailored to `stage2_count` and
+/// configured `concept_tags` (zero hardcoded generic prompts/labels/outfits!) for from-scratch
+/// Local LLM authoring.
+///
+/// Guarantees balanced 3D yaw coverage (`front`, `three_quarter_left`, `three_quarter_right`,
+/// `profile_left`, `profile_right`) and automatically increases Full-Body + adds dedicated
+/// `AccessoryDetail` shots whenever signature concept tags (especially footwear / full-body)
+/// are configured, with deterministic tagged vs. untagged contrast assignment.
+pub fn plan_tailored_stage2_skeleton(
+    stage2_count: usize,
+    concept_tags: &[super::character_dataset::CharacterConceptTag],
+) -> Vec<CharacterShotSpec> {
+    use super::character_dataset::{ConceptCategory, ConceptVisibilityScope};
+    use std::collections::BTreeSet;
+
+    let total = stage2_count.clamp(MIN_STAGE2_SHOT_COUNT, MAX_STAGE2_SHOT_COUNT);
+    let has_fullbody_tag = concept_tags.iter().any(|t| {
+        t.scope == ConceptVisibilityScope::FullBody || t.category() == ConceptCategory::Footwear
+    });
+
+    // 1. Reserve dedicated `AccessoryDetail` shots for configured concept tags (capped so
+    //    core character face/body diversity stays dominant).
+    let mut detail_slots: Vec<(String, &'static str, u32, u32)> = Vec::new();
+    let max_details = (total / 4).clamp(2, 6);
+    for tag in concept_tags {
+        if detail_slots.len() >= max_details {
+            break;
+        }
+        let per_tag = if tag.scope == ConceptVisibilityScope::FullBody
+            || tag.category() == ConceptCategory::Footwear
+        {
+            if total >= 16 { 3 } else { 2 }
+        } else {
+            2
+        };
+        let detail_yaws = ["front", "three_quarter_left", "three_quarter_right"];
+        let detail_dims = [(1024, 1024), (896, 1152), (1024, 1024)];
+        for k in 0..per_tag {
+            if detail_slots.len() >= max_details {
+                break;
+            }
+            let (w, h) = detail_dims[k % detail_dims.len()];
+            detail_slots.push((tag.id.clone(), detail_yaws[k % detail_yaws.len()], w, h));
+        }
+    }
+
+    let main_count = total.saturating_sub(detail_slots.len());
+    // Framing & yaw cycle: when a FullBody/footwear tag is configured, boost Full-Body share (~38%)
+    // so both tagged shots and untagged contrast shots have strong multi-angle coverage.
+    let cycle: &[(CharacterShotCategory, &'static str, u32, u32)] = if has_fullbody_tag {
+        &[
+            (CharacterShotCategory::CloseUp, "front", 1024, 1024),
+            (
+                CharacterShotCategory::FullBody,
+                "three_quarter_left",
+                864,
+                1536,
+            ),
+            (
+                CharacterShotCategory::MediumPortrait,
+                "three_quarter_right",
+                896,
+                1152,
+            ),
+            (
+                CharacterShotCategory::FullBody,
+                "three_quarter_right",
+                864,
+                1536,
+            ),
+            (CharacterShotCategory::Profile, "profile_left", 896, 1152),
+            (CharacterShotCategory::FullBody, "front", 864, 1536),
+            (
+                CharacterShotCategory::WaistUp,
+                "three_quarter_left",
+                1024,
+                1024,
+            ),
+            (
+                CharacterShotCategory::FullBody,
+                "three_quarter_left",
+                1280,
+                960,
+            ),
+            (CharacterShotCategory::Expression, "front", 1024, 1024),
+            (CharacterShotCategory::Profile, "profile_right", 896, 1152),
+            (
+                CharacterShotCategory::FullBody,
+                "three_quarter_right",
+                1440,
+                864,
+            ),
+            (
+                CharacterShotCategory::Lighting,
+                "three_quarter_right",
+                896,
+                1152,
+            ),
+            (
+                CharacterShotCategory::Action,
+                "three_quarter_left",
+                1152,
+                896,
+            ),
+        ]
+    } else {
+        &[
+            (CharacterShotCategory::CloseUp, "front", 1024, 1024),
+            (
+                CharacterShotCategory::MediumPortrait,
+                "three_quarter_right",
+                896,
+                1152,
+            ),
+            (
+                CharacterShotCategory::Expression,
+                "three_quarter_left",
+                1024,
+                1024,
+            ),
+            (CharacterShotCategory::Profile, "profile_right", 896, 1152),
+            (
+                CharacterShotCategory::FullBody,
+                "three_quarter_left",
+                864,
+                1536,
+            ),
+            (CharacterShotCategory::Lighting, "front", 896, 1152),
+            (CharacterShotCategory::WaistUp, "front", 1024, 1024),
+            (
+                CharacterShotCategory::FullBody,
+                "three_quarter_right",
+                1280,
+                960,
+            ),
+            (
+                CharacterShotCategory::CloseUp,
+                "three_quarter_right",
+                896,
+                1152,
+            ),
+            (CharacterShotCategory::Profile, "profile_left", 1024, 1024),
+            (
+                CharacterShotCategory::Action,
+                "three_quarter_left",
+                1152,
+                896,
+            ),
+            (CharacterShotCategory::FullBody, "front", 864, 1536),
+        ]
+    };
+
+    let mut shots: Vec<CharacterShotSpec> = Vec::with_capacity(total);
+    for idx in 0..main_count {
+        let (cat, yaw, w, h) = cycle[idx % cycle.len()];
+        let slot_num = idx + 1;
+        shots.push(CharacterShotSpec {
+            id: format!("s2-{slot_num:02}"),
+            stage: CharacterStage::Stage2Dataset,
+            category: cat,
+            label: format!("Shot {slot_num:02} ({})", cat.short_label()),
+            enabled: true,
+            prompt_body: String::new(),
+            caption_template: String::new(),
+            outfit_hint: String::new(),
+            width: w,
+            height: h,
+            seed: 200 + slot_num as u64,
+            expected_yaw: yaw.to_owned(),
+            concept_tag_ids: Vec::new(),
+        });
+    }
+
+    for (d_idx, (tag_id, yaw, w, h)) in detail_slots.into_iter().enumerate() {
+        let slot_num = main_count + d_idx + 1;
+        shots.push(CharacterShotSpec {
+            id: format!("s2-{slot_num:02}"),
+            stage: CharacterStage::Stage2Dataset,
+            category: CharacterShotCategory::AccessoryDetail,
+            label: format!("Detail {:02}", d_idx + 1),
+            enabled: true,
+            prompt_body: String::new(),
+            caption_template: String::new(),
+            outfit_hint: String::new(),
+            width: w,
+            height: h,
+            seed: 200 + slot_num as u64,
+            expected_yaw: yaw.to_owned(),
+            concept_tag_ids: vec![tag_id],
+        });
+    }
+
+    // Distribute configured concept tags evenly across eligible non-detail Stage 2 slots while
+    // preserving untagged contrast shots (honoring each tag's `scope` and `target_coverage`).
+    for tag in concept_tags {
+        let eligible: Vec<usize> = shots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| tag.scope.matches_shot(s))
+            .map(|(i, _)| i)
+            .collect();
+        let n_elig = eligible.len();
+        if n_elig == 0 {
+            continue;
+        }
+        let want = ((n_elig as f32 * tag.target_coverage.clamp(0.25, 1.0)).round() as usize)
+            .clamp(1, n_elig);
+        let mut chosen: BTreeSet<usize> = BTreeSet::new();
+        if want == n_elig {
+            chosen.extend(eligible.iter().copied());
+        } else {
+            for k in 0..want {
+                let pos = (k * n_elig) / want;
+                if let Some(&shot_idx) = eligible.get(pos) {
+                    chosen.insert(shot_idx);
+                }
+            }
+            for &shot_idx in &eligible {
+                if chosen.len() >= want {
+                    break;
+                }
+                chosen.insert(shot_idx);
+            }
+        }
+        for shot_idx in chosen {
+            if let Some(shot) = shots.get_mut(shot_idx)
+                && !shot.concept_tag_ids.iter().any(|id| id == &tag.id)
+            {
+                shot.concept_tag_ids.push(tag.id.clone());
+            }
+        }
+    }
+
+    shots
+}
+
+/// Concise human-readable breakdown of the planned Stage 2 shot distribution for confirmation dialogs.
+pub fn describe_tailored_stage2_plan(
+    stage2_count: usize,
+    concept_tags: &[super::character_dataset::CharacterConceptTag],
+) -> String {
+    let skeleton = plan_tailored_stage2_skeleton(stage2_count, concept_tags);
+    let mut close_up = 0usize;
+    let mut portrait = 0usize;
+    let mut waist_up = 0usize;
+    let mut profile = 0usize;
+    let mut full_body = 0usize;
+    let mut detail = 0usize;
+    for s in &skeleton {
+        match s.category {
+            CharacterShotCategory::CloseUp | CharacterShotCategory::Expression => close_up += 1,
+            CharacterShotCategory::MediumPortrait | CharacterShotCategory::Lighting => {
+                portrait += 1
+            }
+            CharacterShotCategory::WaistUp | CharacterShotCategory::Action => waist_up += 1,
+            CharacterShotCategory::Profile => profile += 1,
+            CharacterShotCategory::FullBody => full_body += 1,
+            CharacterShotCategory::AccessoryDetail => detail += 1,
+            CharacterShotCategory::Anchor => {}
+        }
+    }
+    let mut parts = vec![
+        format!("{close_up} Close-Up"),
+        format!("{portrait} Portrait"),
+        format!("{profile} Profile"),
+        format!("{waist_up} Waist-Up"),
+        format!("{full_body} Full-Body"),
+    ];
+    if detail > 0 {
+        parts.push(format!("{detail} Accessory Detail"));
+    }
+    let mut summary = format!("{} shots: {}", skeleton.len(), parts.join(" · "));
+    if !concept_tags.is_empty() {
+        let mut tag_parts = Vec::new();
+        for tag in concept_tags {
+            let tagged = skeleton
+                .iter()
+                .filter(|s| s.concept_tag_ids.iter().any(|id| id == &tag.id))
+                .count();
+            let contrast = skeleton
+                .iter()
+                .filter(|s| {
+                    tag.scope.matches_shot(s) && !s.concept_tag_ids.iter().any(|id| id == &tag.id)
+                })
+                .count();
+            tag_parts.push(format!(
+                "`{}` ({tagged} tagged, {contrast} contrast)",
+                tag.display_name()
+            ));
+        }
+        summary.push_str(&format!("\nConcept coverage: {}", tag_parts.join("; ")));
+    }
+    summary
+}

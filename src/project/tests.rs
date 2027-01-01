@@ -3309,7 +3309,7 @@ fn character_concept_conflict_stripping_ref_slots_contrast_and_tailoring_prompts
         0,
         1,
     );
-    assert!(sys_msg.contains("Rewrite `label`"));
+    assert!(sys_msg.contains("Write `label`"));
     assert!(sys_msg.contains("elena9k_shoes"));
     assert!(sys_msg.contains("Anti-Conflict & Anti-Bleed Rules"));
     assert!(user_msg.contains("active_concept_tags"));
@@ -3325,4 +3325,209 @@ fn character_concept_conflict_stripping_ref_slots_contrast_and_tailoring_prompts
     assert!(parsed[0].prompt_body.contains("{outfit}"));
     assert!(parsed[0].caption_template.contains("{trigger}"));
     assert!(parsed[0].caption_template.contains("{outfit}"));
+}
+
+#[test]
+fn character_multiconcept_skeleton_frontloaded_captions_and_secondary_triggers() {
+    use crate::hardware::{HardwareProfile, evaluate_queue_compatibility};
+    use crate::hf::cache::read_safetensors_lora_summary;
+    use crate::project::character_presets::{
+        describe_tailored_stage2_plan, plan_tailored_stage2_skeleton,
+    };
+    use crate::project::{
+        CharacterConceptTag, CharacterDatasetConfig, CharacterDomainPreset, CharacterShotCategory,
+        CharacterShotSpec, CharacterStage, ConceptVisibilityScope, LoraConfig, LoraTrainConfig,
+        ModelAdapter, SystemConfig, WorkItem,
+    };
+    use crate::queue::PlannedStep;
+
+    // 1. Disjoint rare token pool + main-trigger overlap detection + standalone product caption.
+    let mut cfg = CharacterDatasetConfig {
+        character_name: "Elena".to_owned(),
+        trigger_word: "elena9k".to_owned(),
+        class_token: "woman".to_owned(),
+        ..Default::default()
+    };
+    let t1_id = cfg.add_concept_tag();
+    let t1 = cfg.concept_tags.iter_mut().find(|t| t.id == t1_id).unwrap();
+    assert!(!t1.overlaps_main_trigger(&cfg.trigger_word));
+    assert!(t1.include_ref_in_lora);
+    t1.label = "Crimson Sneakers".to_owned();
+    t1.visual_description = "crimson leather high-top sneakers with white soles".to_owned();
+    t1.scope = ConceptVisibilityScope::FullBody;
+    t1.caption_phrase = format!("wearing {}", t1.trigger_token);
+    let t1_tok = t1.trigger_token.clone();
+
+    // Standalone product caption contains the secondary trigger, NOT the main character trigger.
+    let standalone = t1.standalone_product_caption(CharacterDomainPreset::Photorealistic);
+    assert!(standalone.contains(&t1_tok));
+    assert!(!standalone.contains("elena9k"));
+
+    // Overlap detector flags shared prefix tokens like `elena9k_shoes`.
+    let overlapping = CharacterConceptTag {
+        trigger_token: "elena9k_shoes".to_owned(),
+        ..Default::default()
+    };
+    assert!(overlapping.overlaps_main_trigger("elena9k"));
+    assert!(!overlapping.overlaps_main_trigger("other9k"));
+
+    // 2. From-scratch tailored skeleton boosts FullBody + adds AccessoryDetail slots for concept tags.
+    let skeleton = plan_tailored_stage2_skeleton(20, &cfg.concept_tags);
+    assert_eq!(skeleton.len(), 20);
+    assert!(
+        skeleton.iter().all(|s| s.prompt_body.is_empty()),
+        "from-scratch tailored skeleton should leave prompt_body empty for the LLM to author"
+    );
+    let detail_count = skeleton
+        .iter()
+        .filter(|s| s.category == CharacterShotCategory::AccessoryDetail)
+        .count();
+    let fullbody_count = skeleton
+        .iter()
+        .filter(|s| s.category == CharacterShotCategory::FullBody)
+        .count();
+    assert!(
+        detail_count >= 2,
+        "expected dedicated AccessoryDetail shots, got {detail_count}"
+    );
+    assert!(
+        fullbody_count >= 6,
+        "expected boosted FullBody coverage for footwear concept, got {fullbody_count}"
+    );
+    let plan_desc = describe_tailored_stage2_plan(20, &cfg.concept_tags);
+    assert!(plan_desc.contains("Detail"));
+    assert!(plan_desc.contains("Full-Body"));
+
+    // 3. Front-loaded concept caption placement in build_anti_bleed_caption.
+    let mut detail_shot = skeleton
+        .iter()
+        .find(|s| s.category == CharacterShotCategory::AccessoryDetail)
+        .unwrap()
+        .clone();
+    detail_shot.caption_template =
+        "{trigger}, low-angle ground-level detail shot, {outfit}, rain-slicked cobblestone street"
+            .to_owned();
+    let caption = cfg.build_anti_bleed_caption(&detail_shot);
+    let trig_pos = caption.find("elena9k woman").unwrap();
+    let concept_pos = caption.find(&format!("wearing {t1_tok}")).unwrap();
+    let env_pos = caption.find("rain-slicked cobblestone street").unwrap();
+    assert!(
+        trig_pos < concept_pos && concept_pos < env_pos,
+        "concept phrase should be front-loaded before environment details: {caption}"
+    );
+
+    // 4. AccessoryDetail shots are NOT auto-rejected by Best-of-K when face detection returns None.
+    cfg.shots.push(CharacterShotSpec {
+        id: "s2-detail-test".to_owned(),
+        label: "Footwear Detail".to_owned(),
+        stage: CharacterStage::Stage2Dataset,
+        category: CharacterShotCategory::AccessoryDetail,
+        ..detail_shot.clone()
+    });
+    cfg.record_candidate(
+        "s2-detail-test",
+        "out-detail-1".to_owned(),
+        "outputs/detail_1.png".to_owned(),
+        701,
+    );
+    cfg.candidates
+        .get_mut("s2-detail-test")
+        .unwrap()
+        .first_mut()
+        .unwrap()
+        .face_detected = false;
+    cfg.apply_best_of_k_selection();
+    let det_cand = &cfg.candidates["s2-detail-test"][0];
+    assert!(
+        det_cand.selected,
+        "AccessoryDetail shot with no visible face must not be auto-rejected"
+    );
+
+    // 5. Secondary triggers in ModelTuning + prompt expansion preservation.
+    let mut img_wi = WorkItem::new_image("img-sec", "Secondary Trigger Test");
+    img_wi.prompt = format!("full-body street portrait of elena9k woman wearing {t1_tok}");
+    img_wi.tuning.loras.push(LoraConfig {
+        repo_id: "outputs/elena.safetensors".to_owned(),
+        weight_name: None,
+        scale: 0.9,
+        target: None,
+        trigger_word: Some("elena9k woman".to_owned()),
+        auto_apply_trigger: true,
+        secondary_triggers: vec![t1_tok.clone(), "vxk7r".to_owned()],
+        active_secondary_triggers: Vec::new(), // chips OFF by default
+    });
+    // Active triggers only includes primary when chips are OFF:
+    assert_eq!(img_wi.tuning.active_lora_triggers(), vec!["elena9k woman"]);
+    // Preserved triggers for prompt expansion includes `t1_tok` because user typed it, but not `vxk7r`:
+    let preserved = img_wi
+        .tuning
+        .preserved_lora_triggers_for_prompt(&img_wi.prompt);
+    assert!(preserved.contains(&"elena9k woman".to_owned()));
+    assert!(preserved.contains(&t1_tok));
+    assert!(!preserved.contains(&"vxk7r".to_owned()));
+    // Turning the chip ON adds it to active_lora_triggers:
+    img_wi.tuning.loras[0]
+        .active_secondary_triggers
+        .push(t1_tok.clone());
+    assert_eq!(
+        img_wi.tuning.active_lora_triggers(),
+        vec!["elena9k woman".to_owned(), t1_tok.clone()]
+    );
+
+    // 6. Crop guardrail warning when !aspect_bucketing && face_aware_crop && !secondary_triggers.is_empty().
+    let mut lora_wi = WorkItem::new_lora_train("lora-crop", "Crop Guardrail");
+    lora_wi.tuning.lora_train = LoraTrainConfig {
+        aspect_bucketing: false,
+        face_aware_crop: true,
+        secondary_triggers: vec![t1_tok.clone()],
+        ..Default::default()
+    };
+    let step = PlannedStep {
+        item: lora_wi,
+        resolved_inputs: Vec::new(),
+        audio_resolved_inputs: Vec::new(),
+        skip_unchanged_output: None,
+        skip_unchanged_backup: None,
+        variation_of: None,
+        source_work_item_id: None,
+        character_shot_id: None,
+    };
+    let warnings = evaluate_queue_compatibility(
+        &HardwareProfile::default(),
+        &SystemConfig::default(),
+        &[step],
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.title.contains("Face-aware crop")
+                || w.suggestion.contains("Aspect Bucketing")),
+        "expected face-aware crop warning with secondary triggers, got: {warnings:?}"
+    );
+
+    // 7. Safetensors metadata reader parses `ligma.secondary_triggers`.
+    let tmp = unique_temp_dir("st-sec-triggers");
+    let st_path = tmp.join("elena.safetensors");
+    let header_json = serde_json::json!({
+        "__metadata__": {
+            "base_model": "black-forest-labs/FLUX.2-klein-base-9B",
+            "modelspec.architecture": "flux2-klein-9b",
+            "trigger_word": "elena9k woman",
+            "ligma.secondary_triggers": serde_json::to_string(&vec![t1_tok.clone(), "vxk7r".to_owned()]).unwrap(),
+            "ligma.rank": "32",
+            "ligma.alpha": "32"
+        },
+        "transformer.dummy": { "dtype": "F16", "shape": [1], "data_offsets": [0, 2] }
+    });
+    let header_bytes = serde_json::to_vec(&header_json).unwrap();
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+    raw.extend_from_slice(&header_bytes);
+    raw.extend_from_slice(&[0u8, 0u8]);
+    fs::write(&st_path, raw).unwrap();
+    let summary = read_safetensors_lora_summary(&st_path).unwrap();
+    assert_eq!(summary.trigger_word.as_deref(), Some("elena9k woman"));
+    assert_eq!(summary.secondary_triggers, vec![t1_tok, "vxk7r".to_owned()]);
+    assert_eq!(summary.target_adapter, Some(ModelAdapter::Flux2KleinKv));
+    let _ = fs::remove_dir_all(&tmp);
 }

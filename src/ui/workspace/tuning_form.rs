@@ -1732,6 +1732,9 @@ fn build_default_lora_config(
     if let Some(lm) = model.lora.as_ref() {
         cfg.trigger_word = lm.trigger_words.first().cloned();
         cfg.auto_apply_trigger = true;
+        if lm.trigger_words.len() > 1 {
+            cfg.secondary_triggers = lm.trigger_words[1..].to_vec();
+        }
         if let Some(first_file) = lm.weight_files.first() {
             // Only pin weight_name explicitly when multiple files exist or filename is non-default.
             if lm.weight_files.len() > 1
@@ -1820,6 +1823,16 @@ fn lora_stack_section(
                 .tuning
                 .lora_train
                 .effective_trigger_phrase();
+            let mut all_trigs = Vec::new();
+            if !trig.is_empty() {
+                all_trigs.push(trig);
+            }
+            for sec in &rec.work_item_snapshot.tuning.lora_train.secondary_triggers {
+                let s = sec.trim();
+                if !s.is_empty() && !all_trigs.iter().any(|e| e.eq_ignore_ascii_case(s)) {
+                    all_trigs.push(s.to_owned());
+                }
+            }
             let lm = cache::LoraMetadata {
                 base_models: vec![bm.clone()],
                 target_adapter,
@@ -1827,11 +1840,7 @@ fn lora_stack_section(
                 target_label: target_adapter
                     .map(|a| crate::models::format_lora_target_label(a, target_variant.as_deref()))
                     .unwrap_or_else(|| "Project LoRA".to_owned()),
-                trigger_words: if trig.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![trig]
-                },
+                trigger_words: all_trigs,
                 weight_files: Vec::new(),
             };
             if crate::models::is_lora_compatible_with_model(&lm, item.adapter, &item.model_id) {
@@ -2406,6 +2415,100 @@ fn lora_stack_section(
             "Editable LoRA trigger phrase (pre-filled from metadata if available, or type your own). Set the toggle to Add to automatically include it unquoted at generation time, or Off to keep it as a saved note only.",
         );
         card = card.child(trigger_row);
+
+        // Clickable secondary concept trigger pills (OFF by default; click to toggle ON for this
+        // image/video work item and protect verbatim during Local LLM Prompt Expansion).
+        if !cfg.secondary_triggers.is_empty() {
+            let mut sec_pills = row()
+                .flex_wrap()
+                .grow(1.0)
+                .min_w(0.0)
+                .items_center()
+                .gap(4.0);
+            for (s_idx, sec_trig) in cfg.secondary_triggers.iter().enumerate() {
+                let is_active = cfg
+                    .active_secondary_triggers
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(sec_trig));
+                let id_sec = id_base.clone();
+                let sec_val = sec_trig.clone();
+                let chip_label = if is_active {
+                    format!("✓ {sec_trig}")
+                } else {
+                    format!("+ {sec_trig}")
+                };
+                sec_pills = sec_pills.child(tip(
+                    el().key(format!("wi-lora-sec-trig-{idx}-{s_idx}"))
+                        .role("switch")
+                        .checked(is_active)
+                        .label(format!("Toggle secondary LoRA trigger {sec_trig}"))
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(7.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(if is_active {
+                            accent.alpha(0.24)
+                        } else {
+                            t.control_track
+                        })
+                        .hover_fill(if is_active {
+                            accent.alpha(0.36)
+                        } else {
+                            t.hover
+                        })
+                        .border(
+                            1.0,
+                            if is_active {
+                                accent.alpha(0.75)
+                            } else {
+                                t.card_border
+                            },
+                        )
+                        .on_press(move |s: &mut State| {
+                            let _ = s.flush_simple_edits_into_project(false);
+                            s.mutate_work_item_autosave(&id_sec, |wi| {
+                                let mut list = wi.tuning.effective_loras();
+                                if let Some(slot) = list.get_mut(idx) {
+                                    if let Some(pos) = slot
+                                        .active_secondary_triggers
+                                        .iter()
+                                        .position(|a| a.eq_ignore_ascii_case(&sec_val))
+                                    {
+                                        slot.active_secondary_triggers.remove(pos);
+                                    } else {
+                                        slot.active_secondary_triggers.push(sec_val.clone());
+                                    }
+                                }
+                                wi.tuning.loras = list;
+                                wi.tuning.lora_weights = None;
+                            });
+                        })
+                        .child(
+                            text(chip_label)
+                                .font(type_::MONO_CAPTION)
+                                .color(if is_active { accent } else { t.text_secondary }),
+                        ),
+                    tips,
+                    "Optional secondary concept trigger from this LoRA's metadata. Click to include it in this prompt (and protect it verbatim during Prompt Expansion); leave off to generate without the accessory.",
+                ));
+            }
+            card = card.child(
+                row()
+                    .key(format!("wi-lora-sec-row-{idx}"))
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(6.0)
+                    .child(
+                        text("Concepts")
+                            .w(108.0)
+                            .font(type_::LABEL)
+                            .color(t.text_secondary),
+                    )
+                    .child(sec_pills),
+            );
+        }
 
         section = section.child(card);
     }

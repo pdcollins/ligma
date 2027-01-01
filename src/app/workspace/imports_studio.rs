@@ -425,49 +425,62 @@ impl State {
     /// trained LoRA and its trigger phrase attached.
     pub(crate) fn create_image_work_item_for_lora(&mut self, rel_path: String) {
         self.context_menu = None;
-        let (target_adapter, target_variant, trigger_word, base_model_hint) = self
-            .active_project
-            .as_ref()
-            .and_then(|h| {
-                h.project
-                    .output_history
-                    .iter()
-                    .rev()
-                    .find(|r| {
-                        r.path == rel_path && r.work_item_snapshot.kind == WorkItemKind::LoraTrain
-                    })
-                    .map(|r| {
-                        let bm = r.work_item_snapshot.model_id.clone();
-                        let adapter = crate::models::lora_train_target_adapter(&bm);
-                        let variant = adapter
-                            .and_then(|a| crate::models::model_architecture_variant(a, &bm))
-                            .map(str::to_owned);
-                        let trig = r
-                            .work_item_snapshot
-                            .tuning
-                            .lora_train
-                            .effective_trigger_phrase();
-                        let trig_opt = (!trig.is_empty()).then_some(trig);
-                        (adapter, variant, trig_opt, Some(bm))
-                    })
-            })
-            .unwrap_or_else(|| {
-                let trig = if let PreviewContent::Lora {
-                    rel_path: ref p,
-                    summary: Some(ref s),
-                    ..
-                } = self.preview
-                {
-                    if p == &rel_path {
-                        s.trigger_word.clone()
+        let (target_adapter, target_variant, trigger_word, secondary_triggers, base_model_hint) =
+            self.active_project
+                .as_ref()
+                .and_then(|h| {
+                    h.project
+                        .output_history
+                        .iter()
+                        .rev()
+                        .find(|r| {
+                            r.path == rel_path
+                                && r.work_item_snapshot.kind == WorkItemKind::LoraTrain
+                        })
+                        .map(|r| {
+                            let bm = r.work_item_snapshot.model_id.clone();
+                            let adapter = crate::models::lora_train_target_adapter(&bm);
+                            let variant = adapter
+                                .and_then(|a| crate::models::model_architecture_variant(a, &bm))
+                                .map(str::to_owned);
+                            let trig = r
+                                .work_item_snapshot
+                                .tuning
+                                .lora_train
+                                .effective_trigger_phrase();
+                            let trig_opt = (!trig.is_empty()).then_some(trig);
+                            let sec = r
+                                .work_item_snapshot
+                                .tuning
+                                .lora_train
+                                .secondary_triggers
+                                .clone();
+                            (adapter, variant, trig_opt, sec, Some(bm))
+                        })
+                })
+                .unwrap_or_else(|| {
+                    let (trig, sec) = if let PreviewContent::Lora {
+                        rel_path: ref p,
+                        summary: Some(ref s),
+                        ..
+                    } = self.preview
+                    {
+                        if p == &rel_path {
+                            (s.trigger_word.clone(), s.secondary_triggers.clone())
+                        } else {
+                            (None, Vec::new())
+                        }
                     } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                (Some(project::ModelAdapter::Flux2KleinKv), None, trig, None)
-            });
+                        (None, Vec::new())
+                    };
+                    (
+                        Some(project::ModelAdapter::Flux2KleinKv),
+                        None,
+                        trig,
+                        sec,
+                        None,
+                    )
+                });
 
         // Pick the best cached compatible inference checkpoint (preferring fast `kv` variant matching 9B/4B).
         let eff = self.effective_cached_models();
@@ -522,6 +535,7 @@ impl State {
         let mut lora_cfg = project::LoraConfig::new(rel_path);
         lora_cfg.trigger_word = trigger_word.clone();
         lora_cfg.auto_apply_trigger = true;
+        lora_cfg.secondary_triggers = secondary_triggers;
         item.tuning.loras = vec![lora_cfg];
         if let Some(trig) = trigger_word {
             item.prompt = format!(
@@ -648,6 +662,369 @@ impl State {
         self.create_character_dataset_with_hero(input, rel_path, output_record_id, suggested);
     }
 
+    /// Opens the in-app "Attach Output / Asset to Shot" picker modal for a Stage 1 or Stage 2 shot.
+    pub(crate) fn open_attach_character_shot_modal(
+        &mut self,
+        work_item_id: String,
+        shot_id: String,
+    ) {
+        let shot_label = self
+            .active_project
+            .as_ref()
+            .and_then(|h| h.project.work_items.iter().find(|w| w.id == work_item_id))
+            .and_then(|wi| {
+                wi.tuning
+                    .character_dataset
+                    .shots
+                    .iter()
+                    .find(|s| s.id == shot_id)
+                    .map(|s| s.label.clone())
+            })
+            .unwrap_or_else(|| shot_id.clone());
+        self.attach_shot_search = rune::TextEdit::default();
+        self.attach_character_shot_modal = Some(crate::AttachCharacterShotModalState {
+            work_item_id,
+            shot_id,
+            shot_label,
+            tab: crate::AttachCharacterShotTab::Outputs,
+        });
+    }
+
+    /// Attaches an existing project Output (or untracked output path) as a selected, manually
+    /// curated candidate on a Character Studio shot without regenerating.
+    pub(crate) fn attach_output_to_character_shot(
+        &mut self,
+        work_item_id: &str,
+        shot_id: &str,
+        output_id: Option<String>,
+        rel_path: String,
+    ) -> bool {
+        if !project::is_image_path(&rel_path) {
+            self.status_text =
+                format!("Only image files can be attached to character shots (`{rel_path}`).");
+            return false;
+        }
+        self.flush_active_editor_into_project();
+        let mut attached_oid: Option<String> = None;
+        if let Some(handle) = self.active_project.as_mut() {
+            let existing_rec = output_id
+                .as_deref()
+                .and_then(|oid| handle.project.output_record_by_id(oid))
+                .or_else(|| {
+                    handle
+                        .project
+                        .output_history
+                        .iter()
+                        .rev()
+                        .find(|r| r.path == rel_path)
+                })
+                .cloned();
+            let (cand_oid, cand_seed) = if let Some(rec) = existing_rec {
+                (rec.id, rec.work_item_snapshot.tuning.seed)
+            } else {
+                (format!("attached-{}", project::new_uuid_v4()), 0)
+            };
+            if let Some(wi) = handle
+                .project
+                .work_items
+                .iter_mut()
+                .find(|w| w.id == work_item_id && w.kind == WorkItemKind::CharacterDataset)
+            {
+                let ch = &mut wi.tuning.character_dataset;
+                if ch.shots.iter().any(|s| s.id == shot_id) {
+                    let existing_cand_oid = ch.candidates.get(shot_id).and_then(|list| {
+                        list.iter()
+                            .find(|c| c.output_id == cand_oid || c.rel_path == rel_path)
+                            .map(|c| c.output_id.clone())
+                    });
+                    let final_oid = if let Some(prev_oid) = existing_cand_oid {
+                        prev_oid
+                    } else {
+                        ch.record_candidate(shot_id, cand_oid.clone(), rel_path.clone(), cand_seed);
+                        cand_oid
+                    };
+                    ch.set_candidate_selected(shot_id, &final_oid, true);
+                    attached_oid = Some(final_oid);
+                }
+            }
+        }
+        if let Some(oid) = attached_oid {
+            self.inspected_character_candidates
+                .insert((work_item_id.to_owned(), shot_id.to_owned()), oid);
+            self.sync_json_editor_if_clean();
+            self.mark_project_dirty();
+            self.spawn_save_project_inner(true);
+            return true;
+        }
+        false
+    }
+
+    /// Attaches an existing project Asset image as a selected candidate on a Character Studio shot.
+    pub(crate) fn attach_asset_to_character_shot(
+        &mut self,
+        work_item_id: &str,
+        shot_id: &str,
+        rel_path: String,
+    ) -> bool {
+        self.attach_output_to_character_shot(work_item_id, shot_id, None, rel_path)
+    }
+
+    /// Handles drag-and-drop of Outputs or Assets directly onto a Character Studio shot card.
+    pub(crate) fn attach_dropped_item_to_character_shot(
+        &mut self,
+        work_item_id: &str,
+        shot_id: &str,
+        dragged: &LigmaDragItem,
+    ) {
+        self.drag_hover_target = None;
+        let mut attached = 0usize;
+        let mut last_rel: Option<String> = None;
+        match dragged {
+            LigmaDragItem::Output {
+                output_id,
+                rel_path,
+            } => {
+                if self.attach_output_to_character_shot(
+                    work_item_id,
+                    shot_id,
+                    output_id.clone(),
+                    rel_path.clone(),
+                ) {
+                    attached += 1;
+                    last_rel = Some(rel_path.clone());
+                }
+            }
+            LigmaDragItem::Asset { rel_path } => {
+                if self.attach_asset_to_character_shot(work_item_id, shot_id, rel_path.clone()) {
+                    attached += 1;
+                    last_rel = Some(rel_path.clone());
+                }
+            }
+            LigmaDragItem::MultiOutputs { items } => {
+                for (oid, rel_path) in items {
+                    if project::is_image_path(rel_path)
+                        && self.attach_output_to_character_shot(
+                            work_item_id,
+                            shot_id,
+                            oid.clone(),
+                            rel_path.clone(),
+                        )
+                    {
+                        attached += 1;
+                        last_rel = Some(rel_path.clone());
+                    }
+                }
+            }
+            LigmaDragItem::MultiAssets { rel_paths } => {
+                for rel_path in rel_paths {
+                    if project::is_image_path(rel_path)
+                        && self.attach_asset_to_character_shot(
+                            work_item_id,
+                            shot_id,
+                            rel_path.clone(),
+                        )
+                    {
+                        attached += 1;
+                        last_rel = Some(rel_path.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+        if attached > 0 {
+            if let Some(rel) = last_rel {
+                self.spawn_load_preview(rel);
+            }
+            self.status_text = format!("Attached {attached} existing image(s) to shot `{shot_id}`");
+        }
+    }
+
+    /// Opens an OS file dialog to import external image(s) directly onto a Character Studio shot.
+    pub(crate) fn open_character_shot_file_picker(
+        &mut self,
+        work_item_id: String,
+        shot_id: String,
+        tx: &mut Tx,
+    ) {
+        let Some(handle) = &self.active_project else {
+            return;
+        };
+        let opts = FileDialogOptions {
+            title: "Select image(s) to attach to this character shot".to_owned(),
+            directory: Some(handle.root.join(&handle.project.output_dir)),
+            filters: vec![(
+                "Images".to_owned(),
+                vec![
+                    "png".to_owned(),
+                    "jpg".to_owned(),
+                    "jpeg".to_owned(),
+                    "webp".to_owned(),
+                ],
+            )],
+            ..FileDialogOptions::default()
+        };
+        tx.open_files::<State>(opts, move |s, result, _tx| match result {
+            Ok(Some(paths)) if !paths.is_empty() => {
+                s.attach_character_shot_modal = None;
+                s.spawn_import_character_shot_files(work_item_id.clone(), shot_id.clone(), paths);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                s.status_text = format!("File picker unavailable: {err}");
+            }
+        });
+    }
+
+    /// Copies external dropped/picked image files into `assets/` off-thread (or reuses paths
+    /// already inside the project root) and attaches them as candidates on `(work_item_id, shot_id)`.
+    pub(crate) fn spawn_import_character_shot_files(
+        &mut self,
+        work_item_id: String,
+        shot_id: String,
+        files: Vec<PathBuf>,
+    ) {
+        let Some(handle) = &self.active_project else {
+            return;
+        };
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let project_root = handle.root.clone();
+        let assets_dir = handle.project.assets_dir.clone();
+        let tx = self.event_tx.clone();
+        self.status_text = format!("Importing {} image(s) for shot...", files.len());
+        let _ = rune::task::spawn("import-char-shot-files", move || {
+            let mut imported = Vec::new();
+            let mut first_err: Option<String> = None;
+            for src in files {
+                let Some(ext) = src.extension().and_then(|e| e.to_str()) else {
+                    continue;
+                };
+                if !project::is_image_path(&format!("x.{ext}")) {
+                    continue;
+                }
+                if let Ok(rel) = src.strip_prefix(&project_root) {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    if project::validate_relative_path("character_shot_asset", &rel_str).is_ok() {
+                        imported.push(rel_str);
+                        continue;
+                    }
+                }
+                match project::import_asset_file(&project_root, &assets_dir, &src) {
+                    Ok(rel) => imported.push(rel),
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e.to_string());
+                        }
+                    }
+                }
+            }
+            let result = if !imported.is_empty() {
+                Ok(imported)
+            } else {
+                Err(first_err.unwrap_or_else(|| "No valid image files selected.".to_owned()))
+            };
+            let _ = tx.send(AppEvent::CharacterShotFilesImported {
+                project_root,
+                work_item_id,
+                shot_id,
+                result,
+            });
+            waker();
+        });
+    }
+
+    /// Toggles the expanded inline shot editor on `(work_item_id, shot_id)` and loads its fields.
+    pub(crate) fn toggle_expanded_character_shot(&mut self, work_item_id: &str, shot_id: &str) {
+        if self.expanded_character_shot_id.as_deref() == Some(shot_id) {
+            self.apply_expanded_shot_edits();
+            self.expanded_character_shot_id = None;
+            self.expanded_shot_edits = None;
+            return;
+        }
+        self.apply_expanded_shot_edits();
+        self.expanded_character_shot_id = Some(shot_id.to_owned());
+        self.sync_expanded_shot_edits(work_item_id, shot_id);
+    }
+
+    pub(crate) fn sync_expanded_shot_edits(&mut self, work_item_id: &str, shot_id: &str) {
+        let Some(handle) = self.active_project.as_ref() else {
+            self.expanded_shot_edits = None;
+            return;
+        };
+        let Some(shot) = handle
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == work_item_id)
+            .and_then(|wi| {
+                wi.tuning
+                    .character_dataset
+                    .shots
+                    .iter()
+                    .find(|s| s.id == shot_id)
+            })
+        else {
+            self.expanded_shot_edits = None;
+            return;
+        };
+        self.expanded_shot_edits = Some(crate::ExpandedShotEdits {
+            work_item_id: work_item_id.to_owned(),
+            shot_id: shot_id.to_owned(),
+            label: rune::TextEdit::new(&shot.label),
+            prompt_body: rune::TextEdit::new(&shot.prompt_body),
+            outfit_hint: rune::TextEdit::new(&shot.outfit_hint),
+            caption_template: rune::TextEdit::new(&shot.caption_template),
+        });
+    }
+
+    /// Saves inline edits made inside the expanded Character Studio shot card back into the project.
+    pub(crate) fn apply_expanded_shot_edits(&mut self) {
+        let Some(ed) = self.expanded_shot_edits.clone() else {
+            return;
+        };
+        let mut changed = false;
+        if let Some(handle) = self.active_project.as_mut()
+            && let Some(wi) = handle
+                .project
+                .work_items
+                .iter_mut()
+                .find(|w| w.id == ed.work_item_id)
+            && let Some(shot) = wi
+                .tuning
+                .character_dataset
+                .shots
+                .iter_mut()
+                .find(|s| s.id == ed.shot_id)
+        {
+            let new_lbl = ed.label.text.trim().to_owned();
+            let new_body = ed.prompt_body.text.trim().to_owned();
+            let new_outfit = ed.outfit_hint.text.trim().to_owned();
+            let new_cap = ed.caption_template.text.trim().to_owned();
+            if !new_lbl.is_empty() && shot.label != new_lbl {
+                shot.label = new_lbl;
+                changed = true;
+            }
+            if shot.prompt_body != new_body {
+                shot.prompt_body = new_body;
+                changed = true;
+            }
+            if shot.outfit_hint != new_outfit {
+                shot.outfit_hint = new_outfit;
+                changed = true;
+            }
+            if shot.caption_template != new_cap {
+                shot.caption_template = new_cap;
+                changed = true;
+            }
+        }
+        if changed {
+            self.sync_json_editor_if_clean();
+            self.mark_project_dirty();
+            self.spawn_save_project();
+        }
+    }
+
     /// Creates a new `WorkItemKind::CharacterDataset` seeded with a project Asset image as Hero.
     pub(crate) fn create_character_dataset_from_asset(&mut self, rel_path: String) {
         self.context_menu = None;
@@ -736,6 +1113,23 @@ impl State {
             }
         }
 
+        // Export dedicated concept-tag reference photos (when `include_ref_in_lora` is ON) as
+        // clean standalone close-up product samples captioned with ONLY the secondary concept
+        // trigger (never the primary character trigger).
+        for tag in &cfg.concept_tags {
+            if !tag.include_ref_in_lora {
+                continue;
+            }
+            let Some(ref_inp) = &tag.reference_input else {
+                continue;
+            };
+            let training_inp = ref_inp.with_role(InputRole::TrainingSample);
+            if !new_inputs.contains(&training_inp) {
+                new_inputs.push(training_inp);
+                new_descs.push(tag.standalone_product_caption(cfg.domain));
+            }
+        }
+
         if new_inputs.is_empty() {
             self.status_text =
                 "Attach a hero image and select at least one generated shot first.".to_owned();
@@ -743,6 +1137,17 @@ impl State {
         }
 
         let total_samples = new_inputs.len();
+        let has_concept_tags = !cfg.concept_tags.is_empty();
+        let secondary_triggers = cfg.effective_secondary_triggers();
+        let fullbody_sample_phrase = cfg
+            .concept_tags
+            .iter()
+            .find(|t| {
+                t.scope == project::ConceptVisibilityScope::FullBody
+                    || t.category() == project::ConceptCategory::Footwear
+            })
+            .map(|t| t.effective_caption_phrase())
+            .filter(|s| !s.is_empty());
         let linked_id = cfg
             .linked_lora_work_item_id
             .as_deref()
@@ -764,9 +1169,30 @@ impl State {
                         .tuning
                         .lora_train
                         .apply_preset(project::LoraTrainPreset::Character);
-                    // Scale default training steps (~35 steps/image, rounded to 100s) for larger
-                    // curated datasets (>28 images) so high-count packs don't under-converge.
-                    if count > 28 {
+                    if has_concept_tags {
+                        // Multi-concept Character + Signature Accessory LoRAs benefit strongly
+                        // from 1024 px buckets (preserving footwear/accessory detail), rank 32,
+                        // and ~40 passes/image (minimum 1200 steps).
+                        lora_wi.tuning.lora_train.resolution = 1024;
+                        lora_wi.tuning.lora_train.rank = 32;
+                        lora_wi.tuning.lora_train.alpha = 32;
+                        let scaled = (((count as u32) * 40).clamp(1200, 2400) + 50) / 100 * 100;
+                        lora_wi.tuning.lora_train.steps = scaled;
+                        if let Some(ref fb_phrase) = fullbody_sample_phrase
+                            && lora_wi.tuning.lora_train.sample_prompt.trim().is_empty()
+                        {
+                            let subj = if trigger_phrase.is_empty() {
+                                "the character"
+                            } else {
+                                trigger_phrase.as_str()
+                            };
+                            lora_wi.tuning.lora_train.sample_prompt = format!(
+                                "Full-body editorial photograph of {subj}, {fb_phrase}, standing casually on a sunlit city sidewalk, crisp natural daylight, 50mm lens"
+                            );
+                        }
+                    } else if count > 28 {
+                        // Scale default training steps (~35 steps/image, rounded to 100s) for larger
+                        // curated datasets (>28 images) so high-count packs don't under-converge.
                         let scaled = (((count as u32) * 35).clamp(1000, 2400) + 50) / 100 * 100;
                         lora_wi.tuning.lora_train.steps = scaled;
                     }
@@ -777,6 +1203,7 @@ impl State {
                 if !cfg.class_token.trim().is_empty() {
                     lora_wi.tuning.lora_train.class_token = cfg.class_token.trim().to_owned();
                 }
+                lora_wi.tuning.lora_train.secondary_triggers = secondary_triggers.clone();
                 lora_wi.tuning.lora_train.sanitize();
                 lora_wi.tuning.steps = lora_wi.tuning.lora_train.steps;
                 if lora_wi.model_id.trim().is_empty()

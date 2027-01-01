@@ -353,6 +353,7 @@ pub fn parse_story_profile_json(raw: &str) -> Result<StoryCharacterProfile, Stri
                 target_coverage: 0.75,
                 anchor_in_stage1: true,
                 reference_input: None,
+                include_ref_in_lora: true,
             });
         }
     }

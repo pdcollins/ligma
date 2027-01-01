@@ -1248,16 +1248,81 @@ impl State {
         });
     }
 
-    /// Runs Local LLM once to tailor Stage 2 shot titles, prompts, captions, and outfits to `cfg.theme_hint`.
-    pub(crate) fn spawn_tailor_character_shots(&mut self, work_item_id: String) {
+    /// Opens the destructive confirmation dialog before authoring a brand-new Stage 2 shot list
+    /// from scratch via Local LLM tailored to character, theme, and signature concept tags.
+    pub(crate) fn open_rewrite_character_shots_confirm(&mut self, work_item_id: String) {
         self.flush_active_editor_into_project();
         if self.is_gpu_busy() {
             self.status_text =
-                "Wait for the active GPU task to finish before tailoring shots with Local LLM."
+                "Wait for the active GPU task to finish before rewriting shots with Local LLM."
                     .to_owned();
             return;
         }
-        let mut auto_applied_tags = false;
+        let Some(handle) = self.active_project.as_ref() else {
+            return;
+        };
+        let Some(wi) = handle
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == work_item_id)
+        else {
+            return;
+        };
+        let ch = &wi.tuning.character_dataset;
+        let theme = ch.theme_hint.trim().to_owned();
+        if theme.is_empty() {
+            self.status_text =
+                "Enter a Scene Theme (e.g. '1920s noir detective') before rewriting shots."
+                    .to_owned();
+            return;
+        }
+        let target_count = match ch.pack_size {
+            project::CharacterPackSize::Compact12 => 12,
+            project::CharacterPackSize::Standard20 => 20,
+            project::CharacterPackSize::Comprehensive32 => 32,
+            project::CharacterPackSize::Custom => (ch.custom_shot_count as usize).clamp(8, 64),
+        };
+        let existing_stage2_candidates: usize = ch
+            .shots
+            .iter()
+            .filter(|s| s.stage == project::CharacterStage::Stage2Dataset)
+            .map(|s| ch.candidates.get(&s.id).map_or(0, Vec::len))
+            .sum();
+        let plan_summary = project::character_presets::describe_tailored_stage2_plan(
+            target_count,
+            &ch.concept_tags,
+        );
+        let character_name = if ch.character_name.trim().is_empty() {
+            wi.name.clone()
+        } else {
+            ch.character_name.trim().to_owned()
+        };
+        self.rewrite_character_shots_confirm = Some(crate::RewriteCharacterShotsConfirmState {
+            work_item_id,
+            character_name,
+            theme,
+            target_count,
+            plan_summary,
+            existing_stage2_candidates,
+            clear_stage2_candidates: existing_stage2_candidates > 0,
+        });
+    }
+
+    /// Runs Local LLM once to author a brand-new Stage 2 shot distribution from scratch for
+    /// `cfg.theme_hint`, character traits, and configured signature concept tags.
+    pub(crate) fn spawn_tailor_character_shots(
+        &mut self,
+        work_item_id: String,
+        clear_stage2_candidates: bool,
+    ) {
+        self.flush_active_editor_into_project();
+        if self.is_gpu_busy() {
+            self.status_text =
+                "Wait for the active GPU task to finish before rewriting shots with Local LLM."
+                    .to_owned();
+            return;
+        }
         let (
             project_root,
             llm_cfg,
@@ -1267,7 +1332,7 @@ impl State {
             class_token,
             identity_summary,
             concept_tags,
-            stage2_shots,
+            planned_skeleton,
         ) = {
             let Some(handle) = self.active_project.as_mut() else {
                 return;
@@ -1284,25 +1349,20 @@ impl State {
             let theme = ch.theme_hint.trim().to_owned();
             if theme.is_empty() {
                 self.status_text =
-                    "Enter a theme (e.g. '1920s noir detective') before clicking Tailor Shots."
+                    "Enter a theme (e.g. '1920s noir detective') before rewriting shots."
                         .to_owned();
                 return;
             }
-            // Auto-apply pending concept tags so the LLM receives accurate tagged vs contrast shots.
-            if ch.plan_needs_rebuild && !ch.concept_tags.is_empty() {
-                ch.assign_concept_tags_to_shots();
-                auto_applied_tags = true;
-            }
-            let stage2_shots: Vec<project::CharacterShotSpec> = ch
-                .shots
-                .iter()
-                .filter(|s| s.stage == project::CharacterStage::Stage2Dataset && s.enabled)
-                .cloned()
-                .collect();
-            if stage2_shots.is_empty() {
-                self.status_text = "No enabled Stage 2 shots to tailor.".to_owned();
-                return;
-            }
+            let target_count = match ch.pack_size {
+                project::CharacterPackSize::Compact12 => 12,
+                project::CharacterPackSize::Standard20 => 20,
+                project::CharacterPackSize::Comprehensive32 => 32,
+                project::CharacterPackSize::Custom => (ch.custom_shot_count as usize).clamp(8, 64),
+            };
+            let skeleton = project::character_presets::plan_tailored_stage2_skeleton(
+                target_count,
+                &ch.concept_tags,
+            );
             (
                 handle.root.clone(),
                 handle.project.system.local_llm.clone(),
@@ -1312,24 +1372,22 @@ impl State {
                 ch.class_token.clone(),
                 ch.identity_summary.clone(),
                 ch.concept_tags.clone(),
-                stage2_shots,
+                skeleton,
             )
         };
-        if auto_applied_tags {
-            self.sync_json_editor_if_clean();
-            self.mark_project_dirty();
-        }
         let Some(waker) = self.waker.clone() else {
             return;
         };
         let tx = self.event_tx.clone();
         let hf_home = self.config.hf_cache_dir.clone();
         let cancel = Arc::new(AtomicBool::new(false));
-        self.on_demand_gpu_task = Some(format!("Tailoring shots for '{theme}' with Local LLM..."));
+        let count = planned_skeleton.len();
+        self.on_demand_gpu_task = Some(format!(
+            "Rewriting {count} Stage 2 shots for '{theme}' with Local LLM..."
+        ));
         self.on_demand_gpu_cancel = Some(cancel.clone());
         self.status_text = format!(
-            "Tailoring {} Stage 2 shot(s) to theme '{theme}' with Local LLM...",
-            stage2_shots.len()
+            "Authoring {count} brand-new Stage 2 shot(s) for theme '{theme}' with Local LLM..."
         );
 
         let _ = rune::task::spawn("character-tailor-shots", move || {
@@ -1346,12 +1404,14 @@ impl State {
                 &class_token,
                 &identity_summary,
                 &concept_tags,
-                &stage2_shots,
+                &planned_skeleton,
                 &cancel,
             );
             let _ = tx.send(AppEvent::CharacterShotsTailored {
                 project_root,
                 work_item_id,
+                planned_skeleton: Some(planned_skeleton),
+                clear_stage2_candidates,
                 result,
             });
             waker();

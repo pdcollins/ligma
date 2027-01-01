@@ -221,10 +221,18 @@ pub(crate) enum AppEvent {
     CharacterShotsTailored {
         project_root: PathBuf,
         work_item_id: String,
+        planned_skeleton: Option<Vec<crate::project::CharacterShotSpec>>,
+        clear_stage2_candidates: bool,
         result: Result<
             Vec<crate::prompt_expand::TailoredShotPatch>,
             crate::prompt_expand::ExpansionFailure,
         >,
+    },
+    CharacterShotFilesImported {
+        project_root: PathBuf,
+        work_item_id: String,
+        shot_id: String,
+        result: Result<Vec<String>, String>,
     },
     CharacterFacesPolished {
         project_root: PathBuf,
@@ -999,6 +1007,45 @@ pub(crate) enum DragHoverTarget {
         folder_id: String,
         pos: DropPosition,
     },
+    CharacterShot {
+        work_item_id: String,
+        shot_id: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RewriteCharacterShotsConfirmState {
+    pub(crate) work_item_id: String,
+    pub(crate) character_name: String,
+    pub(crate) theme: String,
+    pub(crate) target_count: usize,
+    pub(crate) plan_summary: String,
+    pub(crate) existing_stage2_candidates: usize,
+    pub(crate) clear_stage2_candidates: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AttachCharacterShotTab {
+    Outputs,
+    Assets,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AttachCharacterShotModalState {
+    pub(crate) work_item_id: String,
+    pub(crate) shot_id: String,
+    pub(crate) shot_label: String,
+    pub(crate) tab: AttachCharacterShotTab,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExpandedShotEdits {
+    pub(crate) work_item_id: String,
+    pub(crate) shot_id: String,
+    pub(crate) label: TextEdit,
+    pub(crate) prompt_body: TextEdit,
+    pub(crate) outfit_hint: TextEdit,
+    pub(crate) caption_template: TextEdit,
 }
 
 #[derive(Clone, Debug)]
@@ -1161,6 +1208,9 @@ pub(crate) struct State {
     pub(crate) delete_folder_confirm: Option<DeleteFolderConfirmState>,
     pub(crate) delete_multi_confirm: Option<DeleteMultiConfirmState>,
     pub(crate) delete_unlinked_outputs_confirm: Option<DeleteUnlinkedOutputsConfirmState>,
+    pub(crate) rewrite_character_shots_confirm: Option<RewriteCharacterShotsConfirmState>,
+    pub(crate) attach_character_shot_modal: Option<AttachCharacterShotModalState>,
+    pub(crate) attach_shot_search: TextEdit,
     pub(crate) delete_project_confirm: Option<DeleteProjectConfirmState>,
     pub(crate) model_change_confirm: Option<ModelChangeConfirmState>,
     pub(crate) restore_output_modal: Option<RestoreOutputModalState>,
@@ -1232,6 +1282,8 @@ pub(crate) struct State {
     pub(crate) active_character_scoring: BTreeSet<(PathBuf, String)>,
     /// Optional expanded shot ID in the Character Dataset Simple form for inline prompt editing.
     pub(crate) expanded_character_shot_id: Option<String>,
+    /// Inline text edits for the currently expanded shot card in Character Studio.
+    pub(crate) expanded_shot_edits: Option<ExpandedShotEdits>,
     /// Expanded secondary concept tag cards (`"{work_item_id}:{tag_id}"`) in Character Studio.
     pub(crate) expanded_concept_tags: BTreeSet<String>,
     /// Whether the collapsible Model Generation Tuning card is expanded in Character Studio.
@@ -1389,6 +1441,9 @@ impl Default for State {
             delete_folder_confirm: None,
             delete_multi_confirm: None,
             delete_unlinked_outputs_confirm: None,
+            rewrite_character_shots_confirm: None,
+            attach_character_shot_modal: None,
+            attach_shot_search: TextEdit::default(),
             delete_project_confirm: None,
             model_change_confirm: None,
             restore_output_modal: None,
@@ -1455,6 +1510,7 @@ impl Default for State {
             pending_character_autoscore: BTreeSet::new(),
             active_character_scoring: BTreeSet::new(),
             expanded_character_shot_id: None,
+            expanded_shot_edits: None,
             expanded_concept_tags: BTreeSet::new(),
             char_model_tuning_expanded: false,
             inspected_character_candidates: BTreeMap::new(),
@@ -1566,6 +1622,8 @@ impl State {
             || self.delete_folder_confirm.is_some()
             || self.delete_multi_confirm.is_some()
             || self.delete_unlinked_outputs_confirm.is_some()
+            || self.rewrite_character_shots_confirm.is_some()
+            || self.attach_character_shot_modal.is_some()
             || self.model_change_confirm.is_some()
             || self.restore_output_modal.is_some()
             || self.variations_modal.is_some()
@@ -1588,6 +1646,8 @@ impl State {
             || self.delete_folder_confirm.take().is_some()
             || self.delete_multi_confirm.take().is_some()
             || self.delete_unlinked_outputs_confirm.take().is_some()
+            || self.rewrite_character_shots_confirm.take().is_some()
+            || self.attach_character_shot_modal.take().is_some()
             || self.model_change_confirm.take().is_some()
             || self.restore_output_modal.take().is_some()
         {

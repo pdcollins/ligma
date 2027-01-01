@@ -793,7 +793,15 @@ pub fn build_expansion_messages_with_context(
          === TARGET MODEL CONTRACT ===\n\
          {output_contract}"
     );
-    let lora_triggers = item.tuning.active_lora_triggers();
+    let base_prompt = resolve_base_user_prompt(item, project_root);
+    let prompt_for_triggers = if base_prompt.is_empty() {
+        item.composite_prompt()
+    } else {
+        base_prompt.clone()
+    };
+    let lora_triggers = item
+        .tuning
+        .preserved_lora_triggers_for_prompt(&prompt_for_triggers);
     if !lora_triggers.is_empty() {
         system.push_str(
             "\n\n=== ACTIVE LORA TRIGGER PRESERVATION ===\n\
@@ -807,7 +815,6 @@ pub fn build_expansion_messages_with_context(
         system.push_str(guide_block);
     }
 
-    let base_prompt = resolve_base_user_prompt(item, project_root);
     let orientation = aspect_orientation_label(item.tuning.width, item.tuning.height);
     let inputs_section = format_attached_inputs_section(item);
 
@@ -1639,7 +1646,9 @@ pub fn parse_expansion_response(
         return Err("local LLM returned an empty prompt expansion".to_owned());
     }
 
-    let triggers = item.tuning.active_lora_triggers();
+    let triggers = item
+        .tuning
+        .preserved_lora_triggers_for_prompt(&item.composite_prompt());
     let is_ideogram_json = item.adapter == ModelAdapter::Ideogram46
         && item.prompt_format == PromptFormat::IdeogramJson;
 

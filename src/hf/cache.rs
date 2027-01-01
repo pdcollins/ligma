@@ -726,6 +726,18 @@ fn inspect_safetensors_lora_header(path: &Path) -> Option<(bool, Option<String>,
                 push_unique(&mut triggers, s.to_owned());
             }
         }
+        if let Some(raw_sec) = meta
+            .get("ligma.secondary_triggers")
+            .and_then(|v| v.as_str())
+            && let Ok(list) = serde_json::from_str::<Vec<String>>(raw_sec)
+        {
+            for item in list {
+                let trimmed = item.trim();
+                if !trimmed.is_empty() {
+                    push_unique(&mut triggers, trimmed.to_owned());
+                }
+            }
+        }
     }
 
     Some((is_lora, arch, triggers))
@@ -737,6 +749,7 @@ pub struct SafetensorsLoraSummary {
     pub base_model: Option<String>,
     pub architecture: Option<String>,
     pub trigger_word: Option<String>,
+    pub secondary_triggers: Vec<String>,
     pub rank: Option<u32>,
     pub alpha: Option<u32>,
     pub preset: Option<String>,
@@ -784,6 +797,23 @@ pub fn read_safetensors_lora_summary(path: &Path) -> Option<SafetensorsLoraSumma
             "instance_prompt",
             "trigger_words",
         ]);
+        if let Some(raw_sec) = meta
+            .get("ligma.secondary_triggers")
+            .and_then(|v| v.as_str())
+            && let Ok(list) = serde_json::from_str::<Vec<String>>(raw_sec)
+        {
+            for item in list {
+                let trimmed = item.trim();
+                if !trimmed.is_empty()
+                    && !summary
+                        .secondary_triggers
+                        .iter()
+                        .any(|e| e.eq_ignore_ascii_case(trimmed))
+                {
+                    summary.secondary_triggers.push(trimmed.to_owned());
+                }
+            }
+        }
         summary.rank = get_str(&["ss_network_dim"]).and_then(|s| s.parse::<u32>().ok());
         summary.alpha = get_str(&["ss_network_alpha"]).and_then(|s| s.parse::<u32>().ok());
         summary.preset = get_str(&["ligma.preset"]);

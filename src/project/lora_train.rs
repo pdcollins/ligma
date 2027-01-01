@@ -286,6 +286,10 @@ pub struct LoraTrainConfig {
     pub trigger_word: String,
     /// Optional class noun paired with `trigger_word` (e.g. `woman`, `person`, `style`, `jacket`).
     pub class_token: String,
+    /// Optional secondary concept trigger phrases (e.g. `wearing zqv9k boots`) saved into
+    /// `.safetensors` metadata and respected by standalone product captions & Prompt Expansion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secondary_triggers: Vec<String>,
     /// Fallback caption used when an input has no per-image caption and Vision auto-captioning is off.
     pub default_caption: String,
     /// When true (and Vision LLM is enabled), Phase 0 automatically captions uncaptioned dataset
@@ -344,6 +348,7 @@ impl LoraTrainConfig {
             preset,
             trigger_word: "ohwx".to_owned(),
             class_token: preset.default_class_token().to_owned(),
+            secondary_triggers: Vec::new(),
             default_caption: String::new(),
             auto_caption_with_vision: true,
             resolution: 768,
@@ -535,6 +540,14 @@ impl LoraTrainConfig {
         self.save_every_steps = self.save_every_steps.min(self.steps);
         self.sample_every_steps = self.sample_every_steps.min(self.steps);
         self.sample_steps = self.sample_steps.clamp(1, 60);
+        let mut clean_sec: Vec<String> = Vec::new();
+        for s in &self.secondary_triggers {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !clean_sec.iter().any(|e| e.eq_ignore_ascii_case(trimmed)) {
+                clean_sec.push(trimmed.to_owned());
+            }
+        }
+        self.secondary_triggers = clean_sec;
     }
 
     /// Compact single-line summary for Working Queue rows and tooltips.

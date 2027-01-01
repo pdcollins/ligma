@@ -544,6 +544,8 @@ mod tests {
             target: None,
             trigger_word: Some("wtrclr style".to_owned()),
             auto_apply_trigger: true,
+            secondary_triggers: Vec::new(),
+            active_secondary_triggers: Vec::new(),
         });
         let hash_after = wi.expansion_fingerprint("llm-a");
         assert_ne!(

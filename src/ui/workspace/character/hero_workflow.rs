@@ -567,8 +567,16 @@ pub(super) fn render_quick_workflow_card(
         )
         .child(
             text(format!(
-                "Framing: {} Close-Up · {} Portrait · {} Profile · {} Full-Body  |  Angles: {formatted_yaws}",
-                cov.close_ups, cov.portraits, cov.profiles, cov.full_body
+                "Framing: {} Close-Up · {} Portrait · {} Profile · {} Full-Body{}  |  Angles: {formatted_yaws}",
+                cov.close_ups,
+                cov.portraits,
+                cov.profiles,
+                cov.full_body,
+                if cov.detail_shots > 0 {
+                    format!(" · {} Detail", cov.detail_shots)
+                } else {
+                    String::new()
+                }
             ))
             .max_w_full()
             .font(type_::MONO_CAPTION)

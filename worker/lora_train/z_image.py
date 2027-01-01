@@ -26,6 +26,7 @@ from .common import (
     make_grad_scaler,
     ensure_safetensors_path,
     parse_training_hyperparams,
+    sample_bucket_batch,
     save_prefixed_lora_atomic,
 )
 from .dataset import (
@@ -238,8 +239,7 @@ def train_z_image_lora(
             for _ in range(grad_accum):
                 if is_cancelled():
                     raise CancelledError(f"cancelled during Z-Image grad accum at step {step}")
-                pool = buckets[rng.choice(bucket_keys)]
-                chosen = [rng.choice(pool) for _ in range(batch_size)]
+                chosen = sample_bucket_batch(rng, buckets, bucket_keys, batch_size)
                 x0 = torch.stack([c["latents"] for c in chosen], dim=0).to(device=device, dtype=dtype)
                 cap_feats = [
                     embed_cache["" if (caption_dropout > 0.0 and rng.random() < caption_dropout) else c["caption"]].to(

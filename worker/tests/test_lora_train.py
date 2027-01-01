@@ -392,6 +392,87 @@ class LoraTrainDatasetTests(unittest.TestCase):
         )
         self.assertEqual(m["modelspec.architecture"], "sdxl")
 
+    def test_sample_bucket_batch_weights_by_pool_size(self) -> None:
+        import random
+        from worker.lora_train.common import sample_bucket_batch
+
+        rng = random.Random(12345)
+        buckets = {
+            (1024, 512): ["wide_only"],
+            (768, 1024): [f"port_{i}" for i in range(8)],
+        }
+        keys = list(buckets.keys())
+        wide_hits = 0
+        port_hits = 0
+        trials = 1800
+        for _ in range(trials):
+            batch = sample_bucket_batch(rng, buckets, keys, batch_size=2)
+            self.assertEqual(len(batch), 2)
+            if batch[0] == "wide_only":
+                wide_hits += 1
+            else:
+                port_hits += 1
+                # Sampling without replacement when batch_size <= len(pool)
+                self.assertEqual(len(set(batch)), 2)
+        # Expected ratio ~1:8 (~200 wide vs ~1600 portrait); verify strongly non-uniform (not 1:1)
+        self.assertGreater(port_hits, wide_hits * 5)
+        self.assertLess(wide_hits, trials // 4)
+
+    def test_secondary_trigger_anti_bleed_caption_metadata_and_prompt_injection(self) -> None:
+        from worker.core.prompts import active_lora_triggers
+        from worker.lora_train.common import build_prefixed_lora_metadata
+
+        with tempfile.TemporaryDirectory() as td:
+            img_p = Path(td) / "shoe_ref.png"
+            img_p.write_bytes(b"png")
+            cfg = {
+                "preset": "character",
+                "trigger_word": "elena9k",
+                "class_token": "woman",
+                "secondary_triggers": ["zqv9k"],
+            }
+            # Standalone concept product photo carrying secondary trigger MUST NOT prepend `elena9k woman`
+            prod_cap = resolve_sample_caption(
+                img_p,
+                0,
+                ["zqv9k, studio product photograph of crimson sneakers, isolated on clean backdrop"],
+                cfg,
+            )
+            self.assertFalse(prod_cap.startswith("elena9k"))
+            self.assertIn("zqv9k", prod_cap)
+
+            # Regular character caption without triggers still prepends `elena9k woman`
+            char_cap = resolve_sample_caption(img_p, 0, ["standing in a rainy alley"], cfg)
+            self.assertEqual(char_cap, "elena9k woman, standing in a rainy alley")
+
+            # Metadata builder serializes `ligma.secondary_triggers`
+            meta = build_prefixed_lora_metadata(
+                prefix="transformer",
+                arch_tag="flux2-klein-9b",
+                model_id="black-forest-labs/FLUX.2-klein-base-9B",
+                lora_cfg=cfg,
+                steps_completed=1200,
+                final_loss=0.031,
+                target_modules=["to_q"],
+            )
+            self.assertEqual(json.loads(meta["ligma.secondary_triggers"]), ["zqv9k"])
+
+            # Inference prompt trigger helper includes `active_secondary_triggers`
+            triggers = active_lora_triggers(
+                {
+                    "loras": [
+                        {
+                            "repo_id": "outputs/elena.safetensors",
+                            "trigger_word": "elena9k woman",
+                            "auto_apply_trigger": True,
+                            "secondary_triggers": ["zqv9k", "vxk7r"],
+                            "active_secondary_triggers": ["zqv9k"],
+                        }
+                    ]
+                }
+            )
+            self.assertEqual(triggers, ["elena9k woman", "zqv9k"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,6 +17,10 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_custom_shot_count() -> u32 {
     DEFAULT_CUSTOM_STAGE2_SHOTS
 }
@@ -78,6 +82,9 @@ impl ConceptVisibilityScope {
     }
 
     pub fn matches_shot(self, shot: &CharacterShotSpec) -> bool {
+        if shot.category == CharacterShotCategory::AccessoryDetail {
+            return false;
+        }
         match self {
             Self::FullBody => shot.category == CharacterShotCategory::FullBody,
             Self::UpperAndFullBody => matches!(
@@ -116,6 +123,10 @@ pub struct CharacterConceptTag {
     /// Optional dedicated reference image for this item, attached ONLY to shots tagged with this concept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_input: Option<WorkInput>,
+    /// Export `reference_input` directly into linked `+ LoRA` training as a standalone close-up
+    /// product/detail sample captioned with only this concept's trigger (never the character trigger).
+    #[serde(default = "default_true")]
+    pub include_ref_in_lora: bool,
 }
 
 impl Default for CharacterConceptTag {
@@ -130,6 +141,7 @@ impl Default for CharacterConceptTag {
             target_coverage: 0.75,
             anchor_in_stage1: true,
             reference_input: None,
+            include_ref_in_lora: true,
         }
     }
 }
@@ -407,6 +419,59 @@ impl CharacterConceptTag {
         } else {
             String::new()
         }
+    }
+
+    /// Returns a standalone product/detail LoRA caption for this tag's dedicated reference photo
+    /// (without the character's main trigger phrase or leading `"wearing "` verb).
+    pub fn standalone_product_caption(&self, domain: CharacterDomainPreset) -> String {
+        let cap = self.effective_caption_phrase();
+        let noun = {
+            let low = cap.to_ascii_lowercase();
+            let stripped = [
+                "wearing ",
+                "dressed in ",
+                "sporting ",
+                "carrying ",
+                "holding ",
+            ]
+            .iter()
+            .find_map(|p| low.starts_with(p).then(|| cap[p.len()..].trim()))
+            .unwrap_or(cap.trim());
+            if stripped.is_empty() {
+                self.trigger_token.trim()
+            } else {
+                stripped
+            }
+        };
+        let medium = match domain {
+            CharacterDomainPreset::Photorealistic => "close-up product photograph of",
+            CharacterDomainPreset::Cinematic => "cinematic close-up shot of",
+            CharacterDomainPreset::Stylized3d => "close-up 3D render of",
+            CharacterDomainPreset::Anime => "close-up anime illustration of",
+            CharacterDomainPreset::Custom => "close-up detail image of",
+        };
+        if noun.is_empty() {
+            format!("{medium} signature accessory")
+        } else {
+            format!("{medium} {noun}, clean neutral background, sharp detail")
+        }
+    }
+
+    /// Returns `true` when `trigger_token` shares a subword prefix with the character's main
+    /// `trigger_word` (e.g. `ohwx_shoes` vs `ohwx`), which weakens concept disentanglement in BPE
+    /// tokenizers compared to a disjoint rare token like `zqv9k`.
+    pub fn overlaps_main_trigger(&self, main_trigger: &str) -> bool {
+        let main = main_trigger
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let tok = self.trigger_token.trim().to_ascii_lowercase();
+        if main.len() < 3 || tok.is_empty() {
+            return false;
+        }
+        tok == main || tok.starts_with(&format!("{main}_")) || tok.starts_with(&format!("{main}-"))
     }
 
     /// Infers the broad wardrobe/accessory category for conflict stripping and LLM guidance.
@@ -1194,6 +1259,9 @@ pub enum CharacterShotCategory {
     Lighting,
     Expression,
     Action,
+    /// Tightly framed close-up/lower-body shot highlighting a signature concept/accessory
+    /// (e.g. knee-down footwear shot, torso jacket detail). Face detection is optional here.
+    AccessoryDetail,
 }
 
 impl CharacterShotCategory {
@@ -1208,6 +1276,7 @@ impl CharacterShotCategory {
             Self::Lighting => "Lighting",
             Self::Expression => "Expression",
             Self::Action => "Action",
+            Self::AccessoryDetail => "Detail",
         }
     }
 }
@@ -1410,6 +1479,7 @@ pub struct DatasetCoverageSummary {
     pub portraits: usize,
     pub full_body: usize,
     pub profiles: usize,
+    pub detail_shots: usize,
     pub yaw_buckets: Vec<String>,
     pub warnings: Vec<String>,
 }
@@ -1640,21 +1710,33 @@ impl CharacterDatasetConfig {
         }
     }
 
-    /// Appends a new secondary LoRA concept tag with a unique ID and suggested `<trigger>_item` token.
+    /// Appends a new secondary LoRA concept tag with a unique ID and a disjoint rare trigger token
+    /// (avoiding subword overlap with the main character `trigger_word`).
     pub fn add_concept_tag(&mut self) -> String {
         let used: BTreeSet<&str> = self.concept_tags.iter().map(|t| t.id.as_str()).collect();
         let next_num = (1usize..)
             .find(|n| !used.contains(format!("tag-{n}").as_str()))
             .unwrap_or(self.concept_tags.len() + 1);
         let id = format!("tag-{next_num}");
-        let base_tok = self
+        let main_tok = self
             .trigger_word
             .split_whitespace()
             .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("ohwx")
+            .unwrap_or("")
             .to_ascii_lowercase();
-        let token = format!("{base_tok}_item{next_num}");
+        let used_tokens: BTreeSet<String> = self
+            .concept_tags
+            .iter()
+            .map(|t| t.trigger_token.trim().to_ascii_lowercase())
+            .collect();
+        const RARE_POOL: &[&str] = &[
+            "zqv9k", "vxk7r", "qzm4n", "kxp8w", "jtr6m", "bvn3q", "wcx5k", "hzm2p",
+        ];
+        let token = RARE_POOL
+            .iter()
+            .map(|s| (*s).to_owned())
+            .find(|cand| *cand != main_tok && !used_tokens.contains(cand))
+            .unwrap_or_else(|| format!("zqv{next_num}k"));
         self.concept_tags.push(CharacterConceptTag {
             id: id.clone(),
             trigger_token: token.clone(),
@@ -1665,6 +1747,7 @@ impl CharacterDatasetConfig {
             target_coverage: 0.75,
             anchor_in_stage1: true,
             reference_input: None,
+            include_ref_in_lora: true,
         });
         self.plan_needs_rebuild = true;
         id
@@ -1760,9 +1843,12 @@ impl CharacterDatasetConfig {
                 .map(|(i, _)| i)
                 .collect();
 
-            // Clear old Stage 2 assignments for this tag before re-distributing cleanly.
+            // Clear old Stage 2 assignments for this tag on non-detail shots before re-distributing cleanly
+            // (preserve explicit ownership on dedicated `AccessoryDetail` shots).
             for shot in &mut self.shots {
-                if shot.stage == CharacterStage::Stage2Dataset {
+                if shot.stage == CharacterStage::Stage2Dataset
+                    && shot.category != CharacterShotCategory::AccessoryDetail
+                {
                     shot.concept_tag_ids.retain(|id| id != &tag.id);
                 }
             }
@@ -1802,12 +1888,21 @@ impl CharacterDatasetConfig {
     }
 
     /// Returns `(stage1_tagged, stage2_tagged, stage2_contrast)` counts for `tag_id`.
+    #[cfg(test)]
     pub fn concept_tag_coverage(&self, tag_id: &str) -> (usize, usize, usize) {
+        let (s1, s2_main, s2_detail, _has_ref, s2_contrast) = self.concept_tag_readiness(tag_id);
+        (s1, s2_main + s2_detail, s2_contrast)
+    }
+
+    /// Detailed training readiness breakdown for `tag_id`:
+    /// `(stage1_tagged, stage2_regular_tagged, stage2_detail_tagged, has_ref_in_lora, stage2_contrast)`.
+    pub fn concept_tag_readiness(&self, tag_id: &str) -> (usize, usize, usize, bool, usize) {
         let Some(tag) = self.concept_tags.iter().find(|t| t.id == tag_id) else {
-            return (0, 0, 0);
+            return (0, 0, 0, false, 0);
         };
         let mut s1_tagged = 0usize;
-        let mut s2_tagged = 0usize;
+        let mut s2_main_tagged = 0usize;
+        let mut s2_detail_tagged = 0usize;
         let mut s2_contrast = 0usize;
         for shot in &self.shots {
             if !shot.enabled {
@@ -1822,14 +1917,43 @@ impl CharacterDatasetConfig {
                 }
                 CharacterStage::Stage2Dataset => {
                     if has {
-                        s2_tagged += 1;
+                        if shot.category == CharacterShotCategory::AccessoryDetail {
+                            s2_detail_tagged += 1;
+                        } else {
+                            s2_main_tagged += 1;
+                        }
                     } else if tag.scope.matches_shot(shot) {
                         s2_contrast += 1;
                     }
                 }
             }
         }
-        (s1_tagged, s2_tagged, s2_contrast)
+        let has_ref_in_lora = tag.reference_input.is_some() && tag.include_ref_in_lora;
+        (
+            s1_tagged,
+            s2_main_tagged,
+            s2_detail_tagged,
+            has_ref_in_lora,
+            s2_contrast,
+        )
+    }
+
+    /// Collects deduplicated secondary concept trigger tokens for `.safetensors` metadata,
+    /// anti-bleed standalone product captions, and Prompt Expansion.
+    pub fn effective_secondary_triggers(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for tag in &self.concept_tags {
+            let tok = tag.trigger_token.trim();
+            let chosen = if !tok.is_empty() {
+                tok.to_owned()
+            } else {
+                tag.effective_caption_phrase()
+            };
+            if !chosen.is_empty() && !out.iter().any(|e: &String| e.eq_ignore_ascii_case(&chosen)) {
+                out.push(chosen);
+            }
+        }
+        out
     }
 
     /// Returns active `CharacterConceptTag` references assigned to `shot`.

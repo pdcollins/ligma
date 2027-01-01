@@ -9107,6 +9107,8 @@ fn character_dataset_studio_ui_workflow_scoring_and_lora_handoff() {
     rt.state.apply_event(AppEvent::CharacterShotsTailored {
         project_root: dir.clone(),
         work_item_id: char_id.clone(),
+        planned_skeleton: None,
+        clear_stage2_candidates: false,
         result: Ok(vec![crate::prompt_expand::TailoredShotPatch {
             id: "s2-01".to_owned(),
             label: "Noir Blind Shadows Close-Up".to_owned(),
@@ -9238,6 +9240,8 @@ fn character_dataset_studio_ui_workflow_scoring_and_lora_handoff() {
     rt.state.apply_event(AppEvent::CharacterShotsTailored {
         project_root: dir.clone(),
         work_item_id: char_id.clone(),
+        planned_skeleton: None,
+        clear_stage2_candidates: false,
         result: Ok(vec![crate::prompt_expand::TailoredShotPatch {
             id: "s2-01".to_owned(),
             label: "Rainy Noir Alley Close-Up".to_owned(),
@@ -10275,6 +10279,8 @@ fn character_concept_tags_and_model_tuning_ui_workflow() {
     rt.state.apply_event(AppEvent::CharacterShotsTailored {
         project_root: dir.clone(),
         work_item_id: "char-ui-1".to_owned(),
+        planned_skeleton: None,
+        clear_stage2_candidates: false,
         result: Ok(vec![crate::prompt_expand::TailoredShotPatch {
             id: tagged_fb_id.clone(),
             label: "Cyberpunk Alley Stride".to_owned(),
@@ -10523,11 +10529,12 @@ fn apple_silicon_resource_monitor_renders_gmem_and_gpu_without_shift() {
 #[test]
 fn escape_dismisses_overlays_in_strict_z_order() {
     use crate::app::state::{
-        ActiveRenameTarget, ContextMenuState, ContextMenuTarget, DeleteAssetConfirmState,
-        DeleteFolderConfirmState, DeleteHfVariantConfirmState, DeleteMultiConfirmState,
-        DeleteOutputConfirmState, DeleteProjectConfirmState, DeleteUnlinkedOutputsConfirmState,
-        DeleteWorkItemConfirmState, GenerateVariationsModalState, ModelChangeConfirmState,
-        PreflightPromptState, PreflightRunTarget, RestoreOutputModalState,
+        ActiveRenameTarget, AttachCharacterShotModalState, AttachCharacterShotTab,
+        ContextMenuState, ContextMenuTarget, DeleteAssetConfirmState, DeleteFolderConfirmState,
+        DeleteHfVariantConfirmState, DeleteMultiConfirmState, DeleteOutputConfirmState,
+        DeleteProjectConfirmState, DeleteUnlinkedOutputsConfirmState, DeleteWorkItemConfirmState,
+        GenerateVariationsModalState, ModelChangeConfirmState, PreflightPromptState,
+        PreflightRunTarget, RestoreOutputModalState, RewriteCharacterShotsConfirmState,
     };
     use rune::{Key, KeyEvent, Mods};
 
@@ -10581,6 +10588,21 @@ fn escape_dismisses_overlays_in_strict_z_order() {
             display_names: vec!["a.png".to_owned()],
             total_bytes: 10,
             linked_kept_count: 0,
+        }),
+        rewrite_character_shots_confirm: Some(RewriteCharacterShotsConfirmState {
+            work_item_id: "img-1".to_owned(),
+            character_name: "Hero Shot".to_owned(),
+            theme: "noir".to_owned(),
+            target_count: 20,
+            existing_stage2_candidates: 2,
+            plan_summary: "20 Stage 2 shots".to_owned(),
+            clear_stage2_candidates: true,
+        }),
+        attach_character_shot_modal: Some(AttachCharacterShotModalState {
+            work_item_id: "img-1".to_owned(),
+            shot_id: "s1-front".to_owned(),
+            shot_label: "Front".to_owned(),
+            tab: AttachCharacterShotTab::Outputs,
         }),
         model_change_confirm: Some(ModelChangeConfirmState {
             work_item_id: "img-1".to_owned(),
@@ -10702,6 +10724,12 @@ fn escape_dismisses_overlays_in_strict_z_order() {
         ("delete_unlinked_outputs_confirm", |s| {
             s.delete_unlinked_outputs_confirm.is_some()
         }),
+        ("rewrite_character_shots_confirm", |s| {
+            s.rewrite_character_shots_confirm.is_some()
+        }),
+        ("attach_character_shot_modal", |s| {
+            s.attach_character_shot_modal.is_some()
+        }),
         ("model_change_confirm", |s| s.model_change_confirm.is_some()),
         ("restore_output_modal", |s| s.restore_output_modal.is_some()),
         ("variations_modal", |s| s.variations_modal.is_some()),
@@ -10792,4 +10820,338 @@ fn all_scenes_render_with_zero_rune_layout_warnings() {
         "Scenes emitted Rune key warnings:\n{}",
         failures.join("\n")
     );
+}
+
+#[test]
+fn character_destructive_llm_rewrite_shot_reuse_inline_edit_and_multiconcept_lora_handoff() {
+    let dir = std::env::temp_dir().join(format!("ligma-char-qol-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut handle = Project::create(&dir, "Character QoL").unwrap();
+    std::fs::create_dir_all(dir.join("outputs")).unwrap();
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::write(dir.join("outputs/reused_out.png"), b"out-bytes").unwrap();
+    std::fs::write(dir.join("assets/reused_asset.png"), b"asset-bytes").unwrap();
+    std::fs::write(dir.join("assets/shoe_ref.png"), b"shoe-ref-bytes").unwrap();
+
+    let reused_rec = handle.project.record_output(
+        "outputs/reused_out.png".to_owned(),
+        9,
+        WorkItem::new_image("img-prev", "Previous Hero"),
+        Vec::new(),
+    );
+
+    let mut ch_wi = WorkItem::new_character_dataset("char-qol", "Elena");
+    ch_wi.tuning.character_dataset.character_name = "Elena".to_owned();
+    ch_wi.tuning.character_dataset.trigger_word = "elena9k".to_owned();
+    ch_wi.tuning.character_dataset.class_token = "woman".to_owned();
+    ch_wi.tuning.character_dataset.theme_hint = "cyberpunk neon courier".to_owned();
+    let tag_id = ch_wi.tuning.character_dataset.add_concept_tag();
+    let sec_tok = {
+        let tag = ch_wi
+            .tuning
+            .character_dataset
+            .concept_tags
+            .iter_mut()
+            .find(|t| t.id == tag_id)
+            .unwrap();
+        tag.label = "Neon Sneakers".to_owned();
+        tag.visual_description = "neon cyan high-top sneakers".to_owned();
+        tag.scope = project::ConceptVisibilityScope::FullBody;
+        tag.reference_input = Some(project::WorkInput::AssetFile {
+            path: "assets/shoe_ref.png".to_owned(),
+            role: project::InputRole::Reference,
+        });
+        tag.include_ref_in_lora = true;
+        tag.caption_phrase = format!("wearing {}", tag.trigger_token);
+        tag.trigger_token.clone()
+    };
+    ch_wi
+        .tuning
+        .character_dataset
+        .assign_concept_tags_to_shots();
+    // Seed a Stage 1 anchor and a Stage 2 candidate before destructive rewrite.
+    ch_wi.tuning.character_dataset.record_candidate(
+        "s1-front",
+        "out-s1".to_owned(),
+        "outputs/reused_out.png".to_owned(),
+        101,
+    );
+    ch_wi.tuning.character_dataset.record_candidate(
+        "s2-01",
+        "out-s2-old".to_owned(),
+        "outputs/reused_out.png".to_owned(),
+        201,
+    );
+    handle.project.work_items.push(ch_wi);
+
+    let mut rt = Runtime::new(
+        State {
+            active_project: Some(handle),
+            workspace_editor_split_frac: 0.15,
+            ..State::default()
+        },
+        view,
+        (1280.0, 1600.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.state
+        .select_tree_node(TreeSelection::WorkItemConfig("char-qol".to_owned()));
+    rt.frame(0.0);
+
+    // 1. Opening destructive rewrite confirm modal defaults clear_stage2_candidates = true when candidates exist.
+    rt.state
+        .open_rewrite_character_shots_confirm("char-qol".to_owned());
+    let modal = rt
+        .state
+        .rewrite_character_shots_confirm
+        .as_ref()
+        .expect("rewrite confirm modal should open");
+    assert_eq!(modal.existing_stage2_candidates, 1);
+    assert!(modal.clear_stage2_candidates);
+    assert!(modal.plan_summary.contains("Detail"));
+    rt.frame(0.0);
+
+    // 2. Applying destructive CharacterShotsTailored replaces Stage 2 with planned skeleton,
+    //    preserves Stage 1 anchors, and clears old Stage 2 candidates when requested.
+    let skeleton = project::character_presets::plan_tailored_stage2_skeleton(
+        16,
+        &rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .tuning
+            .character_dataset
+            .concept_tags,
+    );
+    let patches: Vec<crate::prompt_expand::TailoredShotPatch> = skeleton
+        .iter()
+        .map(|s| crate::prompt_expand::TailoredShotPatch {
+            id: s.id.clone(),
+            label: format!("Neon {}", s.id),
+            prompt_body: format!("Tailored neon shot {}, {{outfit}}.", s.id),
+            caption_template: format!("{{trigger}}, tailored neon shot {}, {{outfit}}", s.id),
+            outfit_hint: "wearing a matte charcoal bomber jacket and dark cargos".to_owned(),
+        })
+        .collect();
+    rt.state.rewrite_character_shots_confirm = None;
+    rt.state.apply_event(AppEvent::CharacterShotsTailored {
+        project_root: dir.clone(),
+        work_item_id: "char-qol".to_owned(),
+        planned_skeleton: Some(skeleton.clone()),
+        clear_stage2_candidates: true,
+        result: Ok(patches),
+    });
+    {
+        let cfg = &rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .tuning
+            .character_dataset;
+        assert_eq!(cfg.stage2_shot_count(), 16);
+        assert!(cfg.candidates.contains_key("s1-front"));
+        assert!(!cfg.candidates.contains_key("s2-01"));
+        assert!(
+            cfg.shots
+                .iter()
+                .any(|s| s.category == project::CharacterShotCategory::AccessoryDetail)
+        );
+    }
+
+    // 3. Reusing existing Outputs & Assets on shots via drag-and-drop and modal.
+    rt.state.attach_dropped_item_to_character_shot(
+        "char-qol",
+        "s2-01",
+        &LigmaDragItem::Output {
+            output_id: Some(reused_rec.id.clone()),
+            rel_path: reused_rec.path.clone(),
+        },
+    );
+    rt.state.attach_dropped_item_to_character_shot(
+        "char-qol",
+        "s2-02",
+        &LigmaDragItem::Asset {
+            rel_path: "assets/reused_asset.png".to_owned(),
+        },
+    );
+    {
+        let cfg = &rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .tuning
+            .character_dataset;
+        assert_eq!(cfg.candidates["s2-01"].len(), 1);
+        assert!(cfg.candidates["s2-01"][0].selected);
+        assert!(cfg.manually_curated_shots.contains("s2-01"));
+        assert_eq!(cfg.candidates["s2-02"].len(), 1);
+        assert_eq!(
+            cfg.candidates["s2-02"][0].rel_path,
+            "assets/reused_asset.png"
+        );
+    }
+
+    // Open Attach modal and verify it renders cleanly with zero layout warnings.
+    rt.state
+        .open_attach_character_shot_modal("char-qol".to_owned(), "s2-03".to_owned());
+    rt.frame(0.0);
+    assert!(rt.state.attach_character_shot_modal.is_some());
+    assert!(rt.state.attach_output_to_character_shot(
+        "char-qol",
+        "s2-03",
+        Some(reused_rec.id.clone()),
+        reused_rec.path.clone(),
+    ));
+    rt.state.attach_character_shot_modal = None;
+
+    // 4. Inline shot editing persists automatically via flush_active_editor_into_project().
+    rt.state.toggle_expanded_character_shot("char-qol", "s2-01");
+    rt.frame(0.0);
+    if let Some(edits) = rt.state.expanded_shot_edits.as_mut() {
+        edits.label = TextEdit::new("Custom Rain Overpass");
+        edits.prompt_body = TextEdit::new("Walking across a wet neon overpass, {outfit}.");
+        edits.outfit_hint = TextEdit::new("wearing a waxed slate trench");
+    }
+    rt.state.flush_active_editor_into_project();
+    {
+        let cfg = &rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .tuning
+            .character_dataset;
+        let s = cfg.shots.iter().find(|s| s.id == "s2-01").unwrap();
+        assert_eq!(s.label, "Custom Rain Overpass");
+        assert!(s.prompt_body.contains("wet neon overpass"));
+        assert_eq!(s.outfit_hint, "wearing a waxed slate trench");
+    }
+
+    // 5. Multi-concept `+ LoRA` handoff applies 1024px / r32 / α32 / scaled steps,
+    //    exports concept ref photo with standalone product caption, and carries secondary_triggers.
+    rt.state
+        .create_or_update_lora_from_character("char-qol".to_owned());
+    let lora_wi = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .work_items
+        .iter()
+        .find(|w| w.kind == project::WorkItemKind::LoraTrain)
+        .expect("LoRA work item should be created")
+        .clone();
+    assert_eq!(lora_wi.tuning.lora_train.resolution, 1024);
+    assert_eq!(lora_wi.tuning.lora_train.rank, 32);
+    assert_eq!(lora_wi.tuning.lora_train.alpha, 32);
+    assert!(lora_wi.tuning.lora_train.steps >= 1200);
+    assert_eq!(
+        lora_wi.tuning.lora_train.secondary_triggers,
+        vec![sec_tok.clone()]
+    );
+    assert!(
+        lora_wi
+            .tuning
+            .lora_train
+            .sample_prompt
+            .to_ascii_lowercase()
+            .contains("full-body")
+            && lora_wi.tuning.lora_train.sample_prompt.contains(&sec_tok)
+    );
+    assert!(
+        lora_wi.inputs.iter().any(|inp| matches!(
+            inp,
+            project::WorkInput::AssetFile { path, .. } if path == "assets/shoe_ref.png"
+        )),
+        "concept tag reference_input should be exported into LoRA inputs"
+    );
+    assert!(
+        lora_wi
+            .input_descriptions
+            .iter()
+            .any(|d| d.contains(&sec_tok) && !d.contains("elena9k")),
+        "exported concept ref should receive a standalone product caption without primary character trigger"
+    );
+
+    // 6. Downstream Image work item carries secondary_triggers OFF by default and toggles via chip.
+    let lora_out_rel = lora_wi.output_path.clone();
+    rt.state
+        .active_project
+        .as_mut()
+        .unwrap()
+        .project
+        .record_output(lora_out_rel.clone(), 1024, lora_wi.clone(), Vec::new());
+    rt.state.create_image_work_item_for_lora(lora_out_rel);
+    let img_id = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .work_items
+        .iter()
+        .find(|w| w.kind == project::WorkItemKind::ImageGenerate)
+        .expect("Image work item should be created")
+        .id
+        .clone();
+    // Ensure a LoRA-capable model is selected on the image work item so the LoRA card renders.
+    if let Some(img) = rt
+        .state
+        .active_project
+        .as_mut()
+        .unwrap()
+        .project
+        .work_items
+        .iter_mut()
+        .find(|w| w.id == img_id)
+    {
+        img.adapter = project::ModelAdapter::Flux2KleinKv;
+        img.model_id = "black-forest-labs/FLUX.2-klein-9b-kv".to_owned();
+    }
+    rt.state
+        .select_tree_node(TreeSelection::WorkItemConfig(img_id.clone()));
+    rt.frame(0.0);
+    {
+        let img = rt
+            .state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == img_id)
+            .unwrap();
+        assert_eq!(
+            img.tuning.loras[0].secondary_triggers,
+            vec![sec_tok.clone()]
+        );
+        assert!(img.tuning.loras[0].active_secondary_triggers.is_empty());
+    }
+    rt.click("wi-lora-sec-trig-0-0");
+    rt.frame(0.0);
+    {
+        let img = rt
+            .state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == img_id)
+            .unwrap();
+        assert_eq!(
+            img.tuning.loras[0].active_secondary_triggers,
+            vec![sec_tok.clone()]
+        );
+    }
+    rt.click("wi-lora-sec-trig-0-0");
+    rt.frame(0.0);
+    {
+        let img = rt
+            .state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == img_id)
+            .unwrap();
+        assert!(img.tuning.loras[0].active_secondary_triggers.is_empty());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

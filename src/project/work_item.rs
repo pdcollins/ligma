@@ -1103,6 +1103,14 @@ pub struct LoraConfig {
     /// and automatically prepended before generation if not already present in the prompt.
     #[serde(default = "default_auto_apply_trigger")]
     pub auto_apply_trigger: bool,
+    /// Optional secondary concept trigger phrases discovered from `.safetensors` metadata
+    /// (e.g. `wearing zqv9k boots` from Character Studio concept tags).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secondary_triggers: Vec<String>,
+    /// Subset of `secondary_triggers` explicitly toggled ON for this work item (prepended at
+    /// inference time and preserved verbatim during Prompt Expansion).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_secondary_triggers: Vec<String>,
 }
 
 impl LoraConfig {
@@ -1114,6 +1122,8 @@ impl LoraConfig {
             target: None,
             trigger_word: None,
             auto_apply_trigger: true,
+            secondary_triggers: Vec::new(),
+            active_secondary_triggers: Vec::new(),
         }
     }
 }
@@ -1208,12 +1218,49 @@ impl ModelTuning {
     pub fn active_lora_triggers(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for lora in self.effective_loras() {
-            if !lora.auto_apply_trigger {
-                continue;
-            }
-            if let Some(raw) = lora.trigger_word.as_deref() {
+            if lora.auto_apply_trigger
+                && let Some(raw) = lora.trigger_word.as_deref()
+            {
                 let trimmed = raw.trim();
                 if !trimmed.is_empty()
+                    && !out
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+                {
+                    out.push(trimmed.to_owned());
+                }
+            }
+            for raw_sec in &lora.active_secondary_triggers {
+                let trimmed = raw_sec.trim();
+                if !trimmed.is_empty()
+                    && !out
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+                {
+                    out.push(trimmed.to_owned());
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns all active LoRA triggers PLUS any known `secondary_triggers` that the user
+    /// manually typed into `raw_prompt` (so Local LLM Prompt Expansion never drops or rewrites
+    /// secondary accessory triggers even when their toggle chip is left off).
+    pub fn preserved_lora_triggers_for_prompt(&self, raw_prompt: &str) -> Vec<String> {
+        let mut out = self.active_lora_triggers();
+        let lower_prompt = raw_prompt.to_ascii_lowercase();
+        if lower_prompt.is_empty() {
+            return out;
+        }
+        for lora in self.effective_loras() {
+            for raw_sec in &lora.secondary_triggers {
+                let trimmed = raw_sec.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let lower_sec = trimmed.to_ascii_lowercase();
+                if lower_prompt.contains(&lower_sec)
                     && !out
                         .iter()
                         .any(|existing| existing.eq_ignore_ascii_case(trimmed))

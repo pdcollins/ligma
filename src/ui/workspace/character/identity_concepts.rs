@@ -434,14 +434,29 @@ pub(super) fn render_identity_profile_section(
     let id_tailor = id_base.to_owned();
     let has_theme = !s.simple_tuning.char_theme_hint.text.trim().is_empty();
     let can_tailor = local_llm_ready && has_theme && !gpu_busy;
+    let target_s2_for_rewrite = match cfg.pack_size {
+        CharacterPackSize::Compact12 => 12,
+        CharacterPackSize::Standard20 => 20,
+        CharacterPackSize::Comprehensive32 => 32,
+        CharacterPackSize::Custom => (cfg.custom_shot_count as usize).clamp(8, 64),
+    };
+    let rewrite_plan_hint = if cfg.concept_tags.is_empty() {
+        format!(
+            "Authors {target_s2_for_rewrite} fresh Stage 2 shots from scratch (zero generic defaults) with confirmation."
+        )
+    } else {
+        format!(
+            "Authors {target_s2_for_rewrite} fresh Stage 2 shots (incl. accessory detail + contrast slots) from scratch with confirmation."
+        )
+    };
     let tailor_tip = if !local_llm_ready {
-        "Enable Local LLM in System Config to tailor Stage 2 shots to a theme."
+        "Enable Local LLM in System Config to rewrite Stage 2 shots from scratch."
     } else if !has_theme {
-        "Enter a Scene Theme above before clicking Tailor Shots."
+        "Enter a Scene Theme above before clicking Rewrite All Shots (LLM)..."
     } else if gpu_busy {
         "Disabled while another GPU task is running. Wait for it to finish or cancel it first."
     } else {
-        "Use your Local LLM to rewrite Stage 2 shot titles, scenes, outfits, and anti-bleed captions to match the Scene Theme above while respecting active signature concept tags"
+        "Opens a confirmation dialog, then uses Local LLM to author a completely fresh Stage 2 shot distribution from scratch tailored to your character, theme, and signature concept tags (no generic fallbacks)"
     };
     form = form.child(
         row()
@@ -451,7 +466,7 @@ pub(super) fn render_identity_profile_section(
             .items_center()
             .gap(8.0)
             .child(
-                text("Rewrite Stage 2 titles, scenes & outfits to match Scene Theme while keeping camera angles and signature concepts conflict-free.")
+                text(rewrite_plan_hint)
                     .shrink()
                     .min_w(0.0)
                     .font(type_::MONO_CAPTION)
@@ -461,10 +476,10 @@ pub(super) fn render_identity_profile_section(
             .child(tip(
                 char_secondary_btn(
                     "char-tailor-shots",
-                    "Tailor Shots (LLM)",
+                    "Rewrite All Shots (LLM)...",
                     can_tailor,
                     t,
-                    move |s| s.spawn_tailor_character_shots(id_tailor.clone()),
+                    move |s| s.open_rewrite_character_shots_confirm(id_tailor.clone()),
                 ),
                 tips,
                 tailor_tip,
@@ -558,16 +573,29 @@ pub(super) fn render_concept_tags_card(
             let tag_id = tag.id.clone();
             let expand_key = format!("{id_base}:{tag_id}");
             let is_expanded = s.expanded_concept_tags.contains(&expand_key);
-            let (s1_tagged, s2_tagged, s2_contrast) = cfg.concept_tag_coverage(&tag_id);
-            let balanced = s2_tagged > 0 && s2_contrast > 0;
-            let cov_label = if s2_tagged == 0 {
+            let (s1_tagged, s2_main, s2_detail, has_ref_lora, s2_contrast) =
+                cfg.concept_tag_readiness(&tag_id);
+            let s2_tagged = s2_main + s2_detail;
+            let total_tagged_signal = s1_tagged + s2_tagged + usize::from(has_ref_lora);
+            let ready = total_tagged_signal >= 6 && s2_contrast > 0;
+            let cov_label = if s2_tagged == 0 && s1_tagged == 0 {
                 "unassigned".to_owned()
-            } else if s2_contrast == 0 {
-                format!("{s2_tagged} tagged · 0 contrast")
             } else {
-                format!("{s2_tagged} tagged · {s2_contrast} contrast")
+                let mut segs = Vec::new();
+                if s1_tagged > 0 {
+                    segs.push(format!("{s1_tagged} S1"));
+                }
+                segs.push(format!("{s2_main} S2"));
+                if s2_detail > 0 {
+                    segs.push(format!("{s2_detail} Detail"));
+                }
+                if has_ref_lora {
+                    segs.push("1 Ref".to_owned());
+                }
+                segs.push(format!("{s2_contrast} Contrast"));
+                segs.join(" · ")
             };
-            let cov_color = if balanced { sem.ok } else { sem.warn };
+            let cov_color = if ready { sem.ok } else { sem.warn };
 
             let exp_key_click = expand_key.clone();
             let id_rm = id_base.to_owned();
@@ -781,9 +809,22 @@ pub(super) fn render_concept_tags_card(
                                             s.autosave_simple_tuning_from_edits();
                                         }),
                                     tips,
-                                    "Exact phrase emitted into LoRA training captions (e.g. `wearing ohwx_boots`); avoid repeating visual details here",
+                                    "Exact phrase emitted into LoRA training captions (recommended: include class noun, e.g. `wearing zqv9k boots` or `wearing vxk7r jacket`); avoid visual details here",
                                 )),
                         );
+                    if tag.overlaps_main_trigger(&cfg.trigger_word) {
+                        body = body.child(
+                            text(format!(
+                                "Tip: `{}` shares a prefix with your main character trigger (`{}`). Using a disjoint rare token + class noun (e.g. `zqv9k` / `wearing zqv9k shoes`) separates much more cleanly in LoRA training.",
+                                tag.trigger_token, cfg.trigger_word
+                            ))
+                            .key(format!("char-tag-overlap-tip-{tag_id}"))
+                            .max_w_full()
+                            .font(type_::MONO_CAPTION)
+                            .color(sem.warn)
+                            .wrap(),
+                        );
+                    }
                 }
 
                 let scope_pills: Vec<El> = ConceptVisibilityScope::ALL
@@ -1002,27 +1043,88 @@ pub(super) fn render_concept_tags_card(
                     ))
                     .child(ref_row);
 
-                if s1_tagged > 0 || s2_tagged > 0 {
+                if tag.reference_input.is_some() {
+                    let id_inc_ref = id_base.to_owned();
+                    let tid_inc_ref = tag_id.clone();
+                    body = body.child(tip(
+                        row()
+                            .key(format!("char-tag-lora-ref-row-{tag_id}"))
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(6.0)
+                            .child(
+                                text("Include Ref in LoRA")
+                                    .w(LABEL_W)
+                                    .font(type_::LABEL)
+                                    .color(t.text_secondary)
+                                    .truncate(),
+                            )
+                            .child(
+                                el().key(format!("char-tag-lora-ref-{tag_id}"))
+                                    .role("switch")
+                                    .checked(tag.include_ref_in_lora)
+                                    .label("Include concept reference photo in LoRA dataset")
+                                    .focusable(true)
+                                    .cursor(Cursor::Pointer)
+                                    .px(8.0)
+                                    .py(3.0)
+                                    .radius(radius::SM)
+                                    .fill(if tag.include_ref_in_lora {
+                                        accent
+                                    } else {
+                                        t.control_track
+                                    })
+                                    .hover_fill(if tag.include_ref_in_lora {
+                                        accent
+                                    } else {
+                                        t.hover
+                                    })
+                                    .on_press(move |s: &mut State| {
+                                        mutate_char_cfg(s, &id_inc_ref, |c| {
+                                            if let Some(tg) = c
+                                                .concept_tags
+                                                .iter_mut()
+                                                .find(|x| x.id == tid_inc_ref)
+                                            {
+                                                tg.include_ref_in_lora = !tg.include_ref_in_lora;
+                                            }
+                                        });
+                                    })
+                                    .child(
+                                        text(if tag.include_ref_in_lora { "ON" } else { "OFF" })
+                                            .font(type_::MONO_CAPTION)
+                                            .color(if tag.include_ref_in_lora {
+                                                Color::WHITE
+                                            } else {
+                                                t.text_secondary
+                                            }),
+                                    ),
+                            ),
+                        tips,
+                        "Export this reference photo into + LoRA as a clean close-up product sample captioned with ONLY this concept's trigger (never the main character trigger) to dramatically boost fine accessory detail",
+                    ));
+                }
+
+                if s1_tagged > 0 || s2_tagged > 0 || has_ref_lora {
                     let note = if s2_contrast == 0 {
                         format!(
-                            "Warning: 0 untagged contrast shots ({s1_tagged} Stage 1, {s2_tagged} Stage 2) — lower coverage below 100% so `{}` stays disentangled from the main trigger.",
+                            "Warning: 0 untagged contrast shots ({cov_label}) — lower coverage below 100% so `{}` stays disentangled from the main trigger.",
                             tag.display_name()
                         )
-                    } else {
+                    } else if total_tagged_signal < 6 {
                         format!(
-                            "Assigned: {s1_tagged} Stage 1 anchor(s), {s2_tagged} Stage 2 tagged, {s2_contrast} untagged contrast shot(s)."
+                            "Low tagged sample count ({cov_label}) — use Rewrite All Shots (LLM) or attach a Ref Photo to add detail & full-body coverage (>= 6 tagged samples recommended for reliable LoRA convergence)."
                         )
+                    } else {
+                        format!("Training readiness: {cov_label} (balanced for LoRA training).")
                     };
                     body = body.child(
                         text(note)
                             .key(format!("char-tag-note-{tag_id}"))
                             .max_w_full()
                             .font(type_::MONO_CAPTION)
-                            .color(if s2_contrast == 0 {
-                                sem.warn
-                            } else {
-                                t.text_secondary
-                            })
+                            .color(if !ready { sem.warn } else { t.text_secondary })
                             .wrap(),
                     );
                 }

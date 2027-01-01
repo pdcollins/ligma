@@ -678,6 +678,7 @@ impl State {
     /// (prompts, negative prompts, expanded prompts, or Advanced JSON) into the active project
     /// before queuing/running so unapplied prompt edits are never dropped.
     pub(crate) fn flush_active_editor_into_project(&mut self) {
+        self.apply_expanded_shot_edits();
         if self.tree_selection.supports_simple_mode()
             && self.editor_config_mode == ConfigEditMode::Simple
         {

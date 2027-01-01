@@ -66,6 +66,7 @@ impl State {
             | AppEvent::CharacterHeroAnalyzed { .. }
             | AppEvent::CharacterTurnaroundSplitFinished { .. }
             | AppEvent::CharacterShotsTailored { .. }
+            | AppEvent::CharacterShotFilesImported { .. }
             | AppEvent::CharacterFacesPolished { .. }
             | AppEvent::StoryCharacterSynthesized { .. }
             | AppEvent::StoryProseImported { .. }

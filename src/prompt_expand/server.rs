@@ -1346,6 +1346,7 @@ Anti-Conflict & Anti-Bleed Rules for Signature Concept Tags:\n\
 - Whenever a shot lists `active_concept_tags`, the app AUTOMATICALLY injects that signature item's visual appearance into the image prompt and its trigger token into the LoRA caption. Therefore:\n\
   1. For shots with `active_concept_tags`, OMIT any competing item of those listed categories from `outfit_hint`, `prompt_body`, AND `caption_template` (for example, if a `footwear` tag is active, do NOT mention shoes, boots, sneakers, loafers, heels, sandals, oxfords, or any footwear anywhere in that shot!).\n\
   2. NEVER write the signature item's physical/visual description or trigger token into `caption_template` or `outfit_hint` (strict anti-bleed).\n\
+  3. For `Detail` (`AccessoryDetail`) shots, follow `framing_guidance` strictly so the signature item fills the frame cleanly in a theme-authentic environment while still including `{{outfit}}` and starting `caption_template` with `{{trigger}}, `.\n\
 - Whenever a shot lists `contrast_for_concepts` (untagged contrast shot), include a clearly different, theme-authentic item of that category inside `outfit_hint` (when signature outfit lock is OFF) so contrast shots stay distinct from the signature item.",
             tag_lines.join("\n")
         )
@@ -1367,12 +1368,13 @@ Anti-Conflict & Anti-Bleed Rules for Signature Concept Tags:\n\
     };
 
     let system_msg = format!(
-        "You are a cinematographer and LoRA dataset designer adapting a character dataset shot list to a specific theme: \"{theme}\" (visual style: {}).\n\
+        "You are a cinematographer and LoRA dataset designer authoring a brand-new Stage 2 character training shot list from scratch for the theme/concept: \"{theme}\" (visual style: {}).\n\
 {subject_ctx}\
-Return a JSON object `{{\"shots\": [...]}}` where EVERY input shot has an entry with exact keys: \"id\", \"label\", \"prompt_body\", \"caption_template\", \"outfit_hint\".\n\
+Return a JSON object `{{\"shots\": [...]}}` containing EVERY requested slot with exact keys: \"id\", \"label\", \"prompt_body\", \"caption_template\", \"outfit_hint\".\n\
 Rules:\n\
-- Preserve every shot's exact `id`, framing scale (close-up, portrait, waist-up, profile, full-body), and head/camera yaw orientation (`front`, `three_quarter_left`, `three_quarter_right`, `profile_left`, `profile_right`).\n\
-- Rewrite `label` to a fresh, concise 2–5 word title reflecting the NEW tailored scene/theme and framing or angle (e.g. `Noir Alley 3/4 Right`, `Neon Rain Close-Up`, `Full-Body Rooftop Stride`). Do NOT reuse the old generic `current_label`.\n\
+- Author every shot completely fresh for \"{theme}\" — vary environments, lighting moods, camera angles, expressions, and poses across all slots so every shot feels distinct and authentic to the theme.\n\
+- Preserve every shot's exact `id`, framing scale (`Close-Up`, `Portrait`, `Waist-Up`, `Profile`, `Full-Body`, `Expression`, `Lighting`, `Action`, or `Detail`), and head/camera yaw orientation (`front`, `three_quarter_left`, `three_quarter_right`, `profile_left`, `profile_right`).\n\
+- Write `label` as a fresh, concise 2–5 word title reflecting the tailored scene/theme and framing or angle (e.g. `Noir Alley 3/4 Right`, `Neon Rain Close-Up`, `Full-Body Rooftop Stride`, `Cobblestone Footwear Detail`).\n\
 - {outfit_rule}\n\
 - Start `caption_template` with `{{trigger}}, ` and describe ONLY variable scene, framing, yaw, expression, pose, `{{outfit}}`, environment, and lighting details (NEVER describe immutable face/eye/hair/skin traits).{concept_rules}\n\
 - Output ONLY the raw JSON object (no markdown fences, no commentary).",
@@ -1384,9 +1386,13 @@ Rules:\n\
         .map(|s| {
             let mut active_tags: Vec<String> = Vec::new();
             let mut contrast_cats: Vec<String> = Vec::new();
+            let mut detail_cat: Option<crate::project::ConceptCategory> = None;
             for tag in concept_tags {
                 let is_active = s.concept_tag_ids.iter().any(|id| id == &tag.id);
                 if is_active {
+                    if detail_cat.is_none() {
+                        detail_cat = Some(tag.category());
+                    }
                     active_tags.push(format!(
                         "{} ({})",
                         tag.display_name(),
@@ -1401,12 +1407,31 @@ Rules:\n\
             }
             let mut obj = serde_json::json!({
                 "id": s.id,
-                "current_label": s.label,
                 "category": s.category.short_label(),
                 "expected_yaw": s.expected_yaw,
                 "aspect": format!("{}x{}", s.width, s.height),
-                "current_prompt_body": s.prompt_body,
             });
+            if s.category == crate::project::CharacterShotCategory::AccessoryDetail {
+                let guidance = match detail_cat.unwrap_or(crate::project::ConceptCategory::Footwear)
+                {
+                    crate::project::ConceptCategory::Footwear => {
+                        "Tight lower-body / knee-down close-up framing the character's feet and lower legs standing or stepping on a theme-authentic ground surface so the signature footwear fills the frame sharply (face out of frame)."
+                    }
+                    crate::project::ConceptCategory::Outerwear
+                    | crate::project::ConceptCategory::Bag => {
+                        "Tight waist-to-shoulder detail shot framing the character's torso so the signature garment/bag cut, material, and hardware are clearly visible."
+                    }
+                    crate::project::ConceptCategory::Bottomwear => {
+                        "Tight waist-to-ankle lower-body shot framing the character's silhouette and fabric drape clearly."
+                    }
+                    _ => {
+                        "Tight close-up detail framing highlighting the signature accessory prominently in sharp focus."
+                    }
+                };
+                obj["framing_guidance"] = serde_json::json!(guidance);
+            } else if !s.prompt_body.trim().is_empty() {
+                obj["current_prompt_body"] = serde_json::json!(s.prompt_body);
+            }
             if !active_tags.is_empty() {
                 obj["active_concept_tags"] = serde_json::json!(active_tags);
             }
@@ -1427,7 +1452,7 @@ Rules:\n\
     };
 
     let user_msg = format!(
-        "Chunk {}/{total_chunks} ({} shots). Adapt these shots to theme \"{theme}\" with fresh tailored `label` titles while preserving each shot's framing & yaw:{avoid_note}\n{}",
+        "Chunk {}/{total_chunks} ({} slots). Author a completely fresh, unique set of shots for theme \"{theme}\" with tailored `label` titles matching every slot's exact `id`, `category`, `expected_yaw`, and concept rules:{avoid_note}\n{}",
         chunk_index + 1,
         chunk.len(),
         serde_json::to_string(&compact_in).unwrap_or_default()
@@ -1491,20 +1516,12 @@ pub fn tailor_character_shots_with_llm(
         return Err(err);
     }
 
-    const TAILOR_CHUNK_SIZE: usize = 8;
-    let total_chunks = shots.len().div_ceil(TAILOR_CHUNK_SIZE).max(1);
-    let mut all_patches: Vec<TailoredShotPatch> = Vec::with_capacity(shots.len());
-    let mut prior_labels: Vec<String> = Vec::new();
-
-    for (chunk_idx, chunk) in shots.chunks(TAILOR_CHUNK_SIZE).enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            server.shutdown();
-            return Err(ExpansionFailure {
-                summary: "Shot tailoring cancelled".to_owned(),
-                details: String::new(),
-                exit_code: None,
-            });
-        }
+    let request_chunk = |sub_chunk: &[crate::project::CharacterShotSpec],
+                         prior: &[String],
+                         c_idx: usize,
+                         c_total: usize,
+                         server: &ManagedServer|
+     -> Result<Vec<TailoredShotPatch>, ExpansionFailure> {
         let (system_msg, user_msg) = build_tailor_character_shots_messages(
             theme,
             domain,
@@ -1512,13 +1529,13 @@ pub fn tailor_character_shots_with_llm(
             class_token,
             identity_summary,
             concept_tags,
-            chunk,
-            &prior_labels,
-            chunk_idx,
-            total_chunks,
+            sub_chunk,
+            prior,
+            c_idx,
+            c_total,
         );
         let rf = Some(tailor_shots_response_format());
-        let resp_text = match post_chat_completion_with_limits(
+        let resp_text = post_chat_completion_with_limits(
             port,
             cfg,
             system_msg.clone(),
@@ -1526,24 +1543,14 @@ pub fn tailor_character_shots_with_llm(
             rf,
             0.45,
             cfg.max_tokens.max(2048),
-            &server,
+            server,
             cancel,
-        ) {
-            Ok(v) => v,
-            Err(err) => {
-                server.shutdown();
-                return Err(err);
-            }
-        };
+        )?;
         let parsed: super::guides::ChatResponse =
-            serde_json::from_str(&resp_text).map_err(|e| {
-                let tail = server.stderr_tail();
-                server.shutdown();
-                ExpansionFailure {
-                    summary: format!("Invalid JSON response from llama-server: {e}"),
-                    details: tail,
-                    exit_code: None,
-                }
+            serde_json::from_str(&resp_text).map_err(|e| ExpansionFailure {
+                summary: format!("Invalid JSON response from llama-server: {e}"),
+                details: server.stderr_tail(),
+                exit_code: None,
             })?;
         let content = parsed
             .choices
@@ -1551,8 +1558,8 @@ pub fn tailor_character_shots_with_llm(
             .next()
             .and_then(|c| c.message.content)
             .unwrap_or_default();
-        let patches = match parse_tailored_shots_json(&content) {
-            Ok(p) => p,
+        match parse_tailored_shots_json(&content) {
+            Ok(p) => Ok(p),
             Err(first_err) if !cancel.load(Ordering::Relaxed) => {
                 // Retry once unconstrained if GBNF grammar clashed with the model's chat template.
                 let retry_ok = post_chat_completion_with_limits(
@@ -1563,7 +1570,7 @@ pub fn tailor_character_shots_with_llm(
                     None,
                     0.45,
                     cfg.max_tokens.max(2048),
-                    &server,
+                    server,
                     cancel,
                 )
                 .ok()
@@ -1575,37 +1582,97 @@ pub fn tailor_character_shots_with_llm(
                         .and_then(|c| c.message.content)
                 })
                 .and_then(|c| parse_tailored_shots_json(&c).ok());
-                match retry_ok {
-                    Some(p) => p,
-                    None => {
-                        let tail = server.stderr_tail();
-                        server.shutdown();
-                        return Err(ExpansionFailure {
-                            summary: format!("Could not parse tailored shot list: {first_err}"),
-                            details: format!("Raw output:\n{content}\n\n{tail}"),
-                            exit_code: None,
-                        });
-                    }
-                }
-            }
-            Err(err) => {
-                let tail = server.stderr_tail();
-                server.shutdown();
-                return Err(ExpansionFailure {
-                    summary: format!("Could not parse tailored shot list: {err}"),
-                    details: format!("Raw output:\n{content}\n\n{tail}"),
+                retry_ok.ok_or_else(|| ExpansionFailure {
+                    summary: format!("Could not parse tailored shot list: {first_err}"),
+                    details: format!("Raw output:\n{content}\n\n{}", server.stderr_tail()),
                     exit_code: None,
-                });
+                })
             }
-        };
-        for p in &patches {
+            Err(err) => Err(ExpansionFailure {
+                summary: format!("Could not parse tailored shot list: {err}"),
+                details: format!("Raw output:\n{content}\n\n{}", server.stderr_tail()),
+                exit_code: None,
+            }),
+        }
+    };
+
+    const TAILOR_CHUNK_SIZE: usize = 8;
+    let total_chunks = shots.len().div_ceil(TAILOR_CHUNK_SIZE).max(1);
+    let mut all_patches: Vec<TailoredShotPatch> = Vec::with_capacity(shots.len());
+    let mut prior_labels: Vec<String> = Vec::new();
+
+    for (chunk_idx, chunk) in shots.chunks(TAILOR_CHUNK_SIZE).enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            server.shutdown();
+            return Err(ExpansionFailure {
+                summary: "Shot rewrite cancelled".to_owned(),
+                details: String::new(),
+                exit_code: None,
+            });
+        }
+        let mut chunk_patches =
+            match request_chunk(chunk, &prior_labels, chunk_idx, total_chunks, &server) {
+                Ok(p) => p,
+                Err(err) => {
+                    server.shutdown();
+                    return Err(err);
+                }
+            };
+        // If the LLM omitted any slot IDs in this chunk, retry ONLY those missing slots once
+        // so we never silently fall back to generic defaults.
+        let received_ids: std::collections::HashSet<String> =
+            chunk_patches.iter().map(|p| p.id.clone()).collect();
+        let missing: Vec<crate::project::CharacterShotSpec> = chunk
+            .iter()
+            .filter(|s| !received_ids.contains(&s.id))
+            .cloned()
+            .collect();
+        if !missing.is_empty() && !cancel.load(Ordering::Relaxed) {
+            let extra_prior: Vec<String> = prior_labels
+                .iter()
+                .cloned()
+                .chain(
+                    chunk_patches
+                        .iter()
+                        .map(|p| p.label.trim().to_owned())
+                        .filter(|l| !l.is_empty()),
+                )
+                .collect();
+            if let Ok(recovered) =
+                request_chunk(&missing, &extra_prior, chunk_idx, total_chunks, &server)
+            {
+                chunk_patches.extend(recovered);
+            }
+        }
+        for p in &chunk_patches {
             if !p.label.trim().is_empty() {
                 prior_labels.push(p.label.trim().to_owned());
             }
         }
-        all_patches.extend(patches);
+        all_patches.extend(chunk_patches);
     }
 
     server.shutdown();
+
+    // Guarantee every planned slot received a tailored LLM shot (zero silent generic fallbacks).
+    let got_ids: std::collections::HashSet<&str> =
+        all_patches.iter().map(|p| p.id.as_str()).collect();
+    let still_missing: Vec<&str> = shots
+        .iter()
+        .map(|s| s.id.as_str())
+        .filter(|id| !got_ids.contains(id))
+        .collect();
+    if !still_missing.is_empty() {
+        return Err(ExpansionFailure {
+            summary: format!(
+                "Local LLM omitted {} shot slot(s) after retry ({})",
+                still_missing.len(),
+                still_missing.join(", ")
+            ),
+            details: "Try raising Local LLM Max Tokens in System Config or re-running Rewrite All Shots so every slot is uniquely authored without generic defaults.".to_owned(),
+            exit_code: None,
+        });
+    }
+
     Ok(all_patches)
 }

@@ -146,6 +146,17 @@ pub fn evaluate_queue_compatibility(
                         suggestion: "Set a unique rare trigger token (e.g. `ohwx`) in LoRA Training settings so downstream prompts can invoke the trained concept cleanly.".to_owned(),
                     });
                 }
+                if !item.tuning.lora_train.aspect_bucketing
+                    && item.tuning.lora_train.face_aware_crop
+                    && !item.tuning.lora_train.secondary_triggers.is_empty()
+                {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: "Face-aware square cropping may crop out secondary accessories".to_owned(),
+                        suggestion: "Enable Aspect Bucketing (or disable Face-Aware Crop) in LoRA Training settings so full-body footwear/garment accessories stay visible in training buckets.".to_owned(),
+                    });
+                }
             }
             ModelAdapter::VideoPostProcess => {
                 if step.resolved_inputs.is_empty() {

@@ -34,6 +34,7 @@ from .common import (
     make_grad_scaler,
     ensure_safetensors_path,
     parse_training_hyperparams,
+    sample_bucket_batch,
     save_prefixed_lora_atomic,
 )
 from .dataset import (
@@ -613,9 +614,7 @@ def train_lora(
             for _ in range(grad_accum):
                 if is_cancelled():
                     raise CancelledError(f"cancelled during gradient accumulation at step {step}")
-                bkey = rng.choice(bucket_keys)
-                pool = buckets[bkey]
-                chosen = [rng.choice(pool) for _ in range(batch_size)]
+                chosen = sample_bucket_batch(rng, buckets, bucket_keys, batch_size)
 
                 x0 = torch.stack([c["latents"] for c in chosen], dim=0).to(
                     device=device, dtype=dtype

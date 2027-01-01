@@ -998,6 +998,14 @@ pub(super) fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                     if let Some(ref trig) = sum.trigger_word {
                         meta_box = add_meta_row(meta_box, "Trigger Phrase", trig.clone(), true);
                     }
+                    if !sum.secondary_triggers.is_empty() {
+                        meta_box = add_meta_row(
+                            meta_box,
+                            "Concept Triggers",
+                            sum.secondary_triggers.join(", "),
+                            true,
+                        );
+                    }
                     if let (Some(r), Some(a)) = (sum.rank, sum.alpha) {
                         meta_box = add_meta_row(
                             meta_box,

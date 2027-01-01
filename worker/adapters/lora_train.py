@@ -46,6 +46,11 @@ def _write_mock_safetensors(out_path: Path, model_id: str, lora_cfg: dict[str, A
         meta["trigger_word"] = phrase
         meta["modelspec.trigger_phrase"] = phrase
         meta["ss_trigger_word"] = phrase
+    raw_sec = lora_cfg.get("secondary_triggers")
+    if isinstance(raw_sec, list):
+        sec_clean = [str(s).strip() for s in raw_sec if isinstance(s, str) and str(s).strip()]
+        if sec_clean:
+            meta["ligma.secondary_triggers"] = json.dumps(sec_clean, ensure_ascii=False)
 
     # Two tiny 4-byte F32 tensors (`lora_A` + `lora_B`) so header & tensor scanner recognize it as a LoRA.
     header_obj = {

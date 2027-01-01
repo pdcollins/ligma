@@ -1,16 +1,17 @@
 //! Confirmation modals for destructive actions, model changes, output clearing, and restores.
 
 use rune::tok::{Theme, radius, type_};
-use rune::{Color, El, col, hairline, row, text};
+use rune::{Color, Cursor, El, ScrollSpec, col, el, hairline, row, text, text_input};
 
 use super::{danger_button, modal_backdrop, modal_card, modal_checkbox_row, modal_footer_with_esc};
 use crate::hf::cache::{self, CachedModel, ModelCategory};
 use crate::ui::widgets::{primary_button, secondary_button, secondary_button_tx, tip};
 use crate::{
-    DeleteAssetConfirmState, DeleteFolderConfirmState, DeleteHfVariantConfirmState,
-    DeleteMultiConfirmState, DeleteOutputConfirmState, DeleteProjectConfirmState,
-    DeleteUnlinkedOutputsConfirmState, DeleteWorkItemConfirmState, ModelChangeConfirmState,
-    RestoreOutputModalState, State,
+    AttachCharacterShotModalState, AttachCharacterShotTab, DeleteAssetConfirmState,
+    DeleteFolderConfirmState, DeleteHfVariantConfirmState, DeleteMultiConfirmState,
+    DeleteOutputConfirmState, DeleteProjectConfirmState, DeleteUnlinkedOutputsConfirmState,
+    DeleteWorkItemConfirmState, ModelChangeConfirmState, RestoreOutputModalState,
+    RewriteCharacterShotsConfirmState, State,
 };
 
 pub(crate) fn delete_project_confirm_modal(
@@ -912,4 +913,438 @@ pub(crate) fn hf_delete_variant_confirm_modal(
         .child(modal_footer_with_esc(actions, t));
 
     modal_backdrop("hf-delete-variant-modal-backdrop", dialog)
+}
+
+pub(crate) fn rewrite_character_shots_confirm_modal(
+    confirm: &RewriteCharacterShotsConfirmState,
+    dark: bool,
+    t: Theme,
+    accent: Color,
+) -> El {
+    let warn = crate::ui::widgets::semantic_colors(dark).warn;
+    let danger = crate::ui::widgets::semantic_colors(dark).danger;
+    let wi_id = confirm.work_item_id.clone();
+    let clear_cands = confirm.clear_stage2_candidates;
+
+    let actions = row()
+        .gap(8.0)
+        .child(secondary_button(
+            "rewrite-char-shots-cancel",
+            "Cancel",
+            t,
+            accent,
+            |s: &mut State| s.rewrite_character_shots_confirm = None,
+        ))
+        .child(danger_button(
+            "rewrite-char-shots-confirm",
+            format!("Rewrite All {} Shots", confirm.target_count),
+            "Confirm destructive rewrite of all Stage 2 shots via Local LLM",
+            danger,
+            t.knob,
+            move |s: &mut State| {
+                s.rewrite_character_shots_confirm = None;
+                s.spawn_tailor_character_shots(wi_id.clone(), clear_cands);
+            },
+        ));
+
+    let mut dialog = modal_card("rewrite-char-shots-modal", 520.0, warn.alpha(0.65), t)
+        .child(
+            text(format!("Rewrite All Stage 2 Shots for \"{}\"?", confirm.character_name))
+                .font(type_::TITLE)
+                .color(warn),
+        )
+        .child(
+            text(format!(
+                "Local LLM will author a completely fresh {}-shot Stage 2 list from scratch tailored to theme \"{}\", your character traits, and your signature concept tags — replacing every existing Stage 2 shot (no generic defaults). Stage 1 anchors are preserved.",
+                confirm.target_count, confirm.theme
+            ))
+            .font(type_::BODY)
+            .color(t.text)
+            .wrap(),
+        )
+        .child(
+            col()
+                .w_full()
+                .padding(10.0)
+                .gap(4.0)
+                .radius(radius::SM)
+                .fill(accent.alpha(0.10))
+                .border(1.0, accent.alpha(0.30))
+                .child(
+                    text("PLANNED SHOT DISTRIBUTION")
+                        .font(type_::SECTION)
+                        .color(accent),
+                )
+                .child(
+                    text(confirm.plan_summary.clone())
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text)
+                        .wrap(),
+                ),
+        );
+
+    if confirm.existing_stage2_candidates > 0 {
+        dialog = dialog.child(modal_checkbox_row(
+            "rewrite-char-clear-cands",
+            confirm.clear_stage2_candidates,
+            "Clear existing Stage 2 candidate links (generated files stay safe in Outputs for reuse)",
+            t,
+            accent,
+            |s: &mut State| {
+                if let Some(c) = s.rewrite_character_shots_confirm.as_mut() {
+                    c.clear_stage2_candidates = !c.clear_stage2_candidates;
+                }
+            },
+        ));
+    }
+
+    dialog = dialog
+        .child(hairline(t.separator))
+        .child(modal_footer_with_esc(actions, t));
+
+    modal_backdrop("rewrite-char-shots-backdrop", dialog)
+}
+
+pub(crate) fn attach_character_shot_modal(
+    s: &State,
+    modal: &AttachCharacterShotModalState,
+    t: Theme,
+    accent: Color,
+) -> El {
+    let query = s.attach_shot_search.text.trim().to_ascii_lowercase();
+    let wi_id_browse = modal.work_item_id.clone();
+    let sid_browse = modal.shot_id.clone();
+
+    let tab_btn = |key: &'static str, label: &'static str, tab: AttachCharacterShotTab| -> El {
+        let active = modal.tab == tab;
+        el().key(key)
+            .role("tab")
+            .label(label)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(10.0)
+            .py(4.0)
+            .radius(radius::SM)
+            .fill(if active { accent } else { t.control_track })
+            .hover_fill(if active {
+                accent.mix(Color::WHITE, 0.12)
+            } else {
+                t.hover
+            })
+            .on_press(move |s: &mut State| {
+                if let Some(m) = s.attach_character_shot_modal.as_mut() {
+                    m.tab = tab;
+                }
+            })
+            .child(
+                text(label)
+                    .font(type_::LABEL)
+                    .color(if active { Color::WHITE } else { t.text }),
+            )
+    };
+
+    let mut rows: Vec<El> = Vec::new();
+    if let Some(handle) = s.active_project.as_ref() {
+        match modal.tab {
+            AttachCharacterShotTab::Outputs => {
+                let mut seen_paths = std::collections::BTreeSet::new();
+                for rec in handle.project.output_history.iter().rev() {
+                    if !crate::project::is_image_path(&rec.path) {
+                        continue;
+                    }
+                    if !seen_paths.insert(rec.path.clone()) {
+                        continue;
+                    }
+                    let disp = handle.project.output_display_name(rec);
+                    if !query.is_empty()
+                        && !disp.to_ascii_lowercase().contains(&query)
+                        && !rec.path.to_ascii_lowercase().contains(&query)
+                    {
+                        continue;
+                    }
+                    let wid = modal.work_item_id.clone();
+                    let sid = modal.shot_id.clone();
+                    let oid = Some(rec.id.clone());
+                    let rel = rec.path.clone();
+                    let rel_prev = rec.path.clone();
+                    rows.push(
+                        row()
+                            .key(format!("attach-out-row-{}", rec.id))
+                            .w_full()
+                            .px(8.0)
+                            .py(5.0)
+                            .radius(radius::SM)
+                            .fill(t.bg.alpha(0.55))
+                            .border(1.0, t.card_border)
+                            .items_center()
+                            .justify_between()
+                            .gap(6.0)
+                            .child(
+                                col()
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .gap(2.0)
+                                    .child(text(disp).font(type_::LABEL).color(t.text).truncate())
+                                    .child(
+                                        text(rec.path.clone())
+                                            .font(type_::MONO_CAPTION)
+                                            .color(t.text_secondary)
+                                            .truncate(),
+                                    ),
+                            )
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(4.0)
+                                    .child(
+                                        el().key(format!("attach-out-prev-{}", rec.id))
+                                            .role("button")
+                                            .label("Preview output")
+                                            .focusable(true)
+                                            .cursor(Cursor::Pointer)
+                                            .px(7.0)
+                                            .py(3.0)
+                                            .radius(4.0)
+                                            .fill(t.control_track)
+                                            .hover_fill(t.hover)
+                                            .on_press(move |s: &mut State| {
+                                                s.spawn_load_preview(rel_prev.clone());
+                                            })
+                                            .child(
+                                                text("View")
+                                                    .font(type_::MONO_CAPTION)
+                                                    .color(t.text),
+                                            ),
+                                    )
+                                    .child(
+                                        el().key(format!("attach-out-pick-{}", rec.id))
+                                            .role("button")
+                                            .label("Attach output to shot")
+                                            .focusable(true)
+                                            .cursor(Cursor::Pointer)
+                                            .px(8.0)
+                                            .py(3.0)
+                                            .radius(4.0)
+                                            .fill(accent)
+                                            .hover_fill(accent.mix(Color::WHITE, 0.14))
+                                            .on_press(move |s: &mut State| {
+                                                if s.attach_output_to_character_shot(
+                                                    &wid,
+                                                    &sid,
+                                                    oid.clone(),
+                                                    rel.clone(),
+                                                ) {
+                                                    s.spawn_load_preview(rel.clone());
+                                                    s.attach_character_shot_modal = None;
+                                                    s.status_text = format!(
+                                                        "Attached existing output to shot `{sid}`"
+                                                    );
+                                                }
+                                            })
+                                            .child(
+                                                text("Attach")
+                                                    .font(type_::MONO_CAPTION)
+                                                    .color(Color::WHITE),
+                                            ),
+                                    ),
+                            ),
+                    );
+                }
+            }
+            AttachCharacterShotTab::Assets => {
+                for asset_rel in &s.project_files.assets {
+                    if !crate::project::is_image_path(asset_rel) {
+                        continue;
+                    }
+                    let disp = handle.project.asset_display_name(asset_rel);
+                    if !query.is_empty()
+                        && !disp.to_ascii_lowercase().contains(&query)
+                        && !asset_rel.to_ascii_lowercase().contains(&query)
+                    {
+                        continue;
+                    }
+                    let wid = modal.work_item_id.clone();
+                    let sid = modal.shot_id.clone();
+                    let rel = asset_rel.clone();
+                    let rel_prev = asset_rel.clone();
+                    rows.push(
+                        row()
+                            .key(format!("attach-asset-row-{asset_rel}"))
+                            .w_full()
+                            .px(8.0)
+                            .py(5.0)
+                            .radius(radius::SM)
+                            .fill(t.bg.alpha(0.55))
+                            .border(1.0, t.card_border)
+                            .items_center()
+                            .justify_between()
+                            .gap(6.0)
+                            .child(
+                                col()
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .gap(2.0)
+                                    .child(text(disp).font(type_::LABEL).color(t.text).truncate())
+                                    .child(
+                                        text(asset_rel.clone())
+                                            .font(type_::MONO_CAPTION)
+                                            .color(t.text_secondary)
+                                            .truncate(),
+                                    ),
+                            )
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(4.0)
+                                    .child(
+                                        el().key(format!("attach-asset-prev-{asset_rel}"))
+                                            .role("button")
+                                            .label("Preview asset")
+                                            .focusable(true)
+                                            .cursor(Cursor::Pointer)
+                                            .px(7.0)
+                                            .py(3.0)
+                                            .radius(4.0)
+                                            .fill(t.control_track)
+                                            .hover_fill(t.hover)
+                                            .on_press(move |s: &mut State| {
+                                                s.spawn_load_preview(rel_prev.clone());
+                                            })
+                                            .child(
+                                                text("View")
+                                                    .font(type_::MONO_CAPTION)
+                                                    .color(t.text),
+                                            ),
+                                    )
+                                    .child(
+                                        el().key(format!("attach-asset-pick-{asset_rel}"))
+                                            .role("button")
+                                            .label("Attach asset to shot")
+                                            .focusable(true)
+                                            .cursor(Cursor::Pointer)
+                                            .px(8.0)
+                                            .py(3.0)
+                                            .radius(4.0)
+                                            .fill(accent)
+                                            .hover_fill(accent.mix(Color::WHITE, 0.14))
+                                            .on_press(move |s: &mut State| {
+                                                if s.attach_asset_to_character_shot(
+                                                    &wid,
+                                                    &sid,
+                                                    rel.clone(),
+                                                ) {
+                                                    s.spawn_load_preview(rel.clone());
+                                                    s.attach_character_shot_modal = None;
+                                                    s.status_text = format!(
+                                                        "Attached existing asset to shot `{sid}`"
+                                                    );
+                                                }
+                                            })
+                                            .child(
+                                                text("Attach")
+                                                    .font(type_::MONO_CAPTION)
+                                                    .color(Color::WHITE),
+                                            ),
+                                    ),
+                            ),
+                    );
+                }
+            }
+        }
+    }
+
+    let mut list_box = col()
+        .key("attach-shot-list")
+        .w_full()
+        .h(280.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .gap(4.0);
+    if rows.is_empty() {
+        list_box = list_box.child(
+            text("No matching project images found. Switch tabs, clear the filter, or click Browse File... below.")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    } else {
+        for r in rows {
+            list_box = list_box.child(r);
+        }
+    }
+
+    let actions = row()
+        .gap(8.0)
+        .child(secondary_button_tx(
+            "attach-shot-browse-os",
+            "Browse File...",
+            t,
+            accent,
+            move |s, tx| {
+                s.open_character_shot_file_picker(wi_id_browse.clone(), sid_browse.clone(), tx);
+            },
+        ))
+        .child(secondary_button(
+            "attach-shot-close",
+            "Close",
+            t,
+            accent,
+            |s: &mut State| s.attach_character_shot_modal = None,
+        ));
+
+    let dialog = modal_card("attach-char-shot-modal", 540.0, accent.alpha(0.55), t)
+        .child(
+            text(format!("Attach Existing Image -> {}", modal.shot_label))
+                .font(type_::TITLE)
+                .color(t.text),
+        )
+        .child(
+            text("Reuse any output from earlier runs or any project asset on this shot without regenerating. You can also drag images directly from Outputs/Assets onto any shot row.")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(8.0)
+                .child(
+                    row()
+                        .items_center()
+                        .gap(6.0)
+                        .child(tab_btn(
+                            "attach-shot-tab-outputs",
+                            "Outputs",
+                            AttachCharacterShotTab::Outputs,
+                        ))
+                        .child(tab_btn(
+                            "attach-shot-tab-assets",
+                            "Assets",
+                            AttachCharacterShotTab::Assets,
+                        )),
+                )
+                .child(
+                    text_input(&s.attach_shot_search, type_::MONO_CAPTION)
+                        .key("attach-shot-search")
+                        .label("Filter images by name or path")
+                        .single_line()
+                        .placeholder("Filter by name...", t.text_secondary)
+                        .grow(1.0)
+                        .min_w(140.0)
+                        .px(8.0)
+                        .py(4.0)
+                        .radius(radius::SM)
+                        .fill(t.bg.alpha(0.6))
+                        .border(1.0, t.card_border)
+                        .color(t.text)
+                        .on_edit(|s: &mut State| &mut s.attach_shot_search),
+                ),
+        )
+        .child(list_box)
+        .child(hairline(t.separator))
+        .child(modal_footer_with_esc(actions, t));
+
+    modal_backdrop("attach-char-shot-backdrop", dialog)
 }

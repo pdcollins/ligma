@@ -57,9 +57,36 @@ def build_prefixed_lora_metadata(
         meta["trigger_word"] = phrase
         meta["modelspec.trigger_phrase"] = phrase
         meta["ss_trigger_word"] = phrase
+    raw_sec = lora_cfg.get("secondary_triggers")
+    if isinstance(raw_sec, list):
+        sec_clean: list[str] = []
+        seen_sec: set[str] = set()
+        for entry in raw_sec:
+            s = str(entry or "").strip()
+            if s and s.lower() not in seen_sec:
+                seen_sec.add(s.lower())
+                sec_clean.append(s)
+        if sec_clean:
+            meta["ligma.secondary_triggers"] = json.dumps(sec_clean, ensure_ascii=False)
     if preview_rel:
         meta["ligma.preview_image"] = preview_rel
     return meta
+
+
+def sample_bucket_batch(
+    rng: Any,
+    buckets: dict[Any, list[dict[str, Any]]],
+    bucket_keys: list[Any],
+    batch_size: int,
+) -> list[dict[str, Any]]:
+    """Samples one aspect-ratio bucket weighted proportionally to its sample count so
+    single-image buckets never over-sample relative to multi-image buckets."""
+    weights = [max(1, len(buckets[k])) for k in bucket_keys]
+    bkey = rng.choices(bucket_keys, weights=weights, k=1)[0]
+    pool = buckets[bkey]
+    if batch_size <= len(pool):
+        return list(rng.sample(pool, batch_size))
+    return [rng.choice(pool) for _ in range(batch_size)]
 
 
 def ensure_safetensors_path(out_path: Path) -> Path:

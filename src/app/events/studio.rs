@@ -483,6 +483,8 @@ impl State {
             AppEvent::CharacterShotsTailored {
                 project_root,
                 work_item_id,
+                planned_skeleton,
+                clear_stage2_candidates,
                 result,
             } => {
                 self.on_demand_gpu_task = None;
@@ -498,6 +500,87 @@ impl State {
                     Ok(patches) => {
                         self.flush_active_editor_into_project();
                         let mut applied = 0usize;
+                        let apply_patch_to_shot =
+                            |shot: &mut crate::project::CharacterShotSpec,
+                             patch: &crate::prompt_expand::TailoredShotPatch,
+                             keep_outfit: bool,
+                             tags_snapshot: &[crate::project::CharacterConceptTag]| {
+                                let active_tags: Vec<&crate::project::CharacterConceptTag> = shot
+                                    .concept_tag_ids
+                                    .iter()
+                                    .filter_map(|tid| tags_snapshot.iter().find(|t| &t.id == tid))
+                                    .collect();
+                                let active_cats: Vec<crate::project::ConceptCategory> = active_tags
+                                    .iter()
+                                    .map(|t| t.category())
+                                    .filter(|&c| c != crate::project::ConceptCategory::Other)
+                                    .collect();
+                                let active_visuals: Vec<&str> = active_tags
+                                    .iter()
+                                    .map(|t| t.visual_description.trim())
+                                    .filter(|s| !s.is_empty())
+                                    .collect();
+
+                                let lbl = patch.label.trim();
+                                if !lbl.is_empty() {
+                                    shot.label = if lbl.chars().count() > 52 {
+                                        let s: String = lbl.chars().take(51).collect();
+                                        format!("{s}…")
+                                    } else {
+                                        lbl.to_owned()
+                                    };
+                                }
+
+                                let clean_body = crate::project::strip_conflicting_scene_clauses(
+                                    &patch.prompt_body,
+                                    &active_cats,
+                                    &[],
+                                );
+                                if !clean_body.is_empty() {
+                                    shot.prompt_body = if clean_body.contains("{outfit}") {
+                                        clean_body
+                                    } else if let Some(stem) = clean_body.strip_suffix('.') {
+                                        format!("{stem}, {{outfit}}.")
+                                    } else {
+                                        format!("{clean_body}, {{outfit}}.")
+                                    };
+                                }
+
+                                if !patch.caption_template.is_empty() {
+                                    let clean_cap = crate::project::strip_conflicting_scene_clauses(
+                                        &patch.caption_template,
+                                        &active_cats,
+                                        &active_visuals,
+                                    );
+                                    if !clean_cap.is_empty() {
+                                        let with_trig = if clean_cap.contains("{trigger}") {
+                                            clean_cap
+                                        } else {
+                                            format!("{{trigger}}, {clean_cap}")
+                                        };
+                                        shot.caption_template = if with_trig.contains("{outfit}") {
+                                            with_trig
+                                        } else {
+                                            format!(
+                                                "{}, {{outfit}}",
+                                                with_trig.trim_end_matches(['.', ','])
+                                            )
+                                        };
+                                    }
+                                }
+
+                                if !keep_outfit && !patch.outfit_hint.is_empty() {
+                                    let clean_outfit =
+                                        crate::project::strip_conflicting_outfit_categories(
+                                            &patch.outfit_hint,
+                                            &active_cats,
+                                        );
+                                    if !clean_outfit.is_empty() {
+                                        shot.outfit_hint = clean_outfit;
+                                    }
+                                }
+                            };
+
                         if let Some(handle) = self.active_project.as_mut()
                             && let Some(wi) = handle
                                 .project
@@ -511,91 +594,86 @@ impl State {
                             > = patches.iter().map(|p| (p.id.as_str(), p)).collect();
                             let keep_outfit = wi.tuning.character_dataset.keep_signature_outfit;
                             let tags_snapshot = wi.tuning.character_dataset.concept_tags.clone();
-                            for shot in &mut wi.tuning.character_dataset.shots {
-                                if let Some(patch) = by_id.get(shot.id.as_str()) {
-                                    let active_tags: Vec<&crate::project::CharacterConceptTag> =
-                                        shot.concept_tag_ids
-                                            .iter()
-                                            .filter_map(|tid| {
-                                                tags_snapshot.iter().find(|t| &t.id == tid)
-                                            })
-                                            .collect();
-                                    let active_cats: Vec<crate::project::ConceptCategory> =
-                                        active_tags
-                                            .iter()
-                                            .map(|t| t.category())
-                                            .filter(|&c| {
-                                                c != crate::project::ConceptCategory::Other
-                                            })
-                                            .collect();
-                                    let active_visuals: Vec<&str> = active_tags
-                                        .iter()
-                                        .map(|t| t.visual_description.trim())
-                                        .filter(|s| !s.is_empty())
-                                        .collect();
 
-                                    let lbl = patch.label.trim();
-                                    if !lbl.is_empty() {
-                                        shot.label = if lbl.chars().count() > 52 {
-                                            let s: String = lbl.chars().take(51).collect();
-                                            format!("{s}…")
-                                        } else {
-                                            lbl.to_owned()
-                                        };
+                            if let Some(mut new_s2) = planned_skeleton {
+                                wi.tuning.character_dataset.ensure_all_stage1_anchors();
+                                let mut stage1: Vec<crate::project::CharacterShotSpec> = wi
+                                    .tuning
+                                    .character_dataset
+                                    .shots
+                                    .iter()
+                                    .filter(|s| {
+                                        s.stage == crate::project::CharacterStage::Stage1Anchor
+                                    })
+                                    .cloned()
+                                    .collect();
+                                for s1 in &mut stage1 {
+                                    s1.concept_tag_ids
+                                        .retain(|id| tags_snapshot.iter().any(|t| &t.id == id));
+                                    for tag in &tags_snapshot {
+                                        let want =
+                                            tag.anchor_in_stage1 && tag.scope.matches_shot(s1);
+                                        let has = s1.concept_tag_ids.iter().any(|id| id == &tag.id);
+                                        if want && !has {
+                                            s1.concept_tag_ids.push(tag.id.clone());
+                                        } else if !want && has {
+                                            s1.concept_tag_ids.retain(|id| id != &tag.id);
+                                        }
                                     }
-
-                                    let clean_body =
-                                        crate::project::strip_conflicting_scene_clauses(
-                                            &patch.prompt_body,
-                                            &active_cats,
-                                            &[],
+                                }
+                                let stage1_ids: std::collections::BTreeSet<String> =
+                                    stage1.iter().map(|s| s.id.clone()).collect();
+                                for shot in &mut new_s2 {
+                                    if let Some(patch) = by_id.get(shot.id.as_str()) {
+                                        apply_patch_to_shot(
+                                            shot,
+                                            patch,
+                                            keep_outfit,
+                                            &tags_snapshot,
                                         );
-                                    if !clean_body.is_empty() {
-                                        shot.prompt_body = if clean_body.contains("{outfit}") {
-                                            clean_body
-                                        } else if let Some(stem) = clean_body.strip_suffix('.') {
-                                            format!("{stem}, {{outfit}}.")
-                                        } else {
-                                            format!("{clean_body}, {{outfit}}.")
-                                        };
+                                        applied += 1;
                                     }
-
-                                    if !patch.caption_template.is_empty() {
-                                        let clean_cap =
-                                            crate::project::strip_conflicting_scene_clauses(
-                                                &patch.caption_template,
-                                                &active_cats,
-                                                &active_visuals,
-                                            );
-                                        if !clean_cap.is_empty() {
-                                            let with_trig = if clean_cap.contains("{trigger}") {
-                                                clean_cap
-                                            } else {
-                                                format!("{{trigger}}, {clean_cap}")
-                                            };
-                                            shot.caption_template =
-                                                if with_trig.contains("{outfit}") {
-                                                    with_trig
-                                                } else {
-                                                    format!(
-                                                        "{}, {{outfit}}",
-                                                        with_trig.trim_end_matches(['.', ','])
-                                                    )
-                                                };
-                                        }
+                                }
+                                let mut rebuilt = stage1;
+                                rebuilt.extend(new_s2);
+                                let valid_ids: std::collections::BTreeSet<String> =
+                                    rebuilt.iter().map(|s| s.id.clone()).collect();
+                                wi.tuning.character_dataset.shots = rebuilt;
+                                wi.tuning.character_dataset.plan_needs_rebuild = false;
+                                if clear_stage2_candidates {
+                                    wi.tuning
+                                        .character_dataset
+                                        .candidates
+                                        .retain(|id, _| stage1_ids.contains(id));
+                                    wi.tuning
+                                        .character_dataset
+                                        .manually_curated_shots
+                                        .retain(|id| stage1_ids.contains(id));
+                                    self.inspected_character_candidates.retain(|(wid, sid), _| {
+                                        wid != &work_item_id || stage1_ids.contains(sid)
+                                    });
+                                } else {
+                                    wi.tuning
+                                        .character_dataset
+                                        .candidates
+                                        .retain(|id, _| valid_ids.contains(id));
+                                    wi.tuning
+                                        .character_dataset
+                                        .manually_curated_shots
+                                        .retain(|id| valid_ids.contains(id));
+                                }
+                                self.expanded_shot_edits = None;
+                            } else {
+                                for shot in &mut wi.tuning.character_dataset.shots {
+                                    if let Some(patch) = by_id.get(shot.id.as_str()) {
+                                        apply_patch_to_shot(
+                                            shot,
+                                            patch,
+                                            keep_outfit,
+                                            &tags_snapshot,
+                                        );
+                                        applied += 1;
                                     }
-
-                                    if !keep_outfit && !patch.outfit_hint.is_empty() {
-                                        let clean_outfit =
-                                            crate::project::strip_conflicting_outfit_categories(
-                                                &patch.outfit_hint,
-                                                &active_cats,
-                                            );
-                                        if !clean_outfit.is_empty() {
-                                            shot.outfit_hint = clean_outfit;
-                                        }
-                                    }
-                                    applied += 1;
                                 }
                             }
                             if applied > 0 {
@@ -606,6 +684,7 @@ impl State {
                                     wi.tuning.character_dataset.custom_shot_count =
                                         (s2_count as u32).clamp(8, 64);
                                 }
+                                wi.tuning.character_dataset.sanitize();
                             }
                         }
                         if applied > 0 {
@@ -614,15 +693,56 @@ impl State {
                             self.spawn_save_project_inner(true);
                         }
                         self.status_text =
-                            format!("Tailored {applied} Stage 2 character shot(s) via Local LLM");
+                            format!("Rewrote {applied} Stage 2 character shot(s) via Local LLM");
                     }
                     Err(failure) => {
-                        self.status_text =
-                            format!("Shot-list theme tailoring failed: {}", failure.summary);
+                        self.status_text = format!("Shot-list rewrite failed: {}", failure.summary);
                         self.notice_modal = Some((
-                            "Local LLM Shot Tailoring Failed".to_owned(),
+                            "Local LLM Shot Rewrite Failed".to_owned(),
                             format!("{}\n\n{}", failure.summary, failure.details),
                         ));
+                    }
+                }
+                true
+            }
+            AppEvent::CharacterShotFilesImported {
+                project_root,
+                work_item_id,
+                shot_id,
+                result,
+            } => {
+                let is_active = self
+                    .active_project
+                    .as_ref()
+                    .is_some_and(|h| h.root == project_root);
+                if !is_active {
+                    return true;
+                }
+                match result {
+                    Ok(rel_paths) => {
+                        let mut attached = 0usize;
+                        let mut last_rel: Option<String> = None;
+                        for rel in rel_paths {
+                            if self.attach_asset_to_character_shot(
+                                &work_item_id,
+                                &shot_id,
+                                rel.clone(),
+                            ) {
+                                attached += 1;
+                                last_rel = Some(rel);
+                            }
+                        }
+                        if attached > 0 {
+                            self.spawn_scan_project_files();
+                            if let Some(rel) = last_rel {
+                                self.spawn_load_preview(rel);
+                            }
+                            self.status_text =
+                                format!("Attached {attached} image(s) to shot `{shot_id}`");
+                        }
+                    }
+                    Err(err) => {
+                        self.status_text = format!("Failed importing image for shot: {err}");
                     }
                 }
                 true

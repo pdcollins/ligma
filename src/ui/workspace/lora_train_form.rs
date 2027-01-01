@@ -217,7 +217,50 @@ pub(super) fn simple_lora_train_view(s: &State, item_id: &str, t: Theme, accent:
                     .color(if eff_phrase.is_empty() { warn } else { accent })
                     .truncate(),
                 ),
-        )
+        );
+    if !lt.secondary_triggers.is_empty() {
+        form = form.child(
+            row()
+                .key("lt-secondary-triggers-row")
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(8.0)
+                .child(
+                    text("Concept Triggers")
+                        .w(LABEL_W)
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                )
+                .child(
+                    text(lt.secondary_triggers.join(" · "))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .font(type_::MONO_CAPTION)
+                        .color(accent)
+                        .wrap(),
+                ),
+        );
+        if !lt.aspect_bucketing && lt.face_aware_crop {
+            form = form.child(
+                col()
+                    .key("lt-crop-accessory-warn")
+                    .w_full()
+                    .padding(8.0)
+                    .radius(radius::SM)
+                    .fill(warn.alpha(0.12))
+                    .border(1.0, warn.alpha(0.45))
+                    .child(
+                        text("Warning: Aspect Bucketing is OFF while Face-Aware Crop is ON. Square face-centered cropping will chop footwear and lower-body accessories out of full-body images — enable Aspect Bucketing below.")
+                            .max_w_full()
+                            .font(type_::MONO_CAPTION)
+                            .color(warn)
+                            .wrap(),
+                    ),
+            );
+        }
+    }
+    form = form
         .child(simple_toggle_row(
             "lt-auto-caption",
             "lt-auto-caption-knob",

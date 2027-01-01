@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import Any
 
 def active_lora_triggers(tuning: dict[str, Any]) -> list[str]:
-    """Returns deduplicated, unquoted trigger phrases from active LoRAs with `auto_apply_trigger` enabled."""
+    """Returns deduplicated, unquoted trigger phrases from active LoRAs with `auto_apply_trigger`
+    enabled plus any explicitly toggled `active_secondary_triggers`."""
     raw_list = tuning.get("loras")
     if not isinstance(raw_list, list):
         return []
@@ -16,15 +17,21 @@ def active_lora_triggers(tuning: dict[str, Any]) -> list[str]:
     for entry in raw_list:
         if not isinstance(entry, dict):
             continue
-        if not entry.get("auto_apply_trigger", True):
-            continue
-        raw_trig = entry.get("trigger_word")
-        if not isinstance(raw_trig, str):
-            continue
-        trig = raw_trig.strip()
-        if trig and trig.lower() not in seen:
-            seen.add(trig.lower())
-            out.append(trig)
+        if entry.get("auto_apply_trigger", True):
+            raw_trig = entry.get("trigger_word")
+            if isinstance(raw_trig, str):
+                trig = raw_trig.strip()
+                if trig and trig.lower() not in seen:
+                    seen.add(trig.lower())
+                    out.append(trig)
+        raw_sec = entry.get("active_secondary_triggers")
+        if isinstance(raw_sec, list):
+            for s in raw_sec:
+                if isinstance(s, str):
+                    st = s.strip()
+                    if st and st.lower() not in seen:
+                        seen.add(st.lower())
+                        out.append(st)
     return out
 
 

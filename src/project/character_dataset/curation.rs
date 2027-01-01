@@ -226,6 +226,12 @@ impl CharacterDatasetConfig {
             .iter()
             .map(|s| (s.id.clone(), self.effective_threshold_for_shot(s)))
             .collect();
+        let detail_shot_ids: BTreeSet<String> = self
+            .shots
+            .iter()
+            .filter(|s| s.category == CharacterShotCategory::AccessoryDetail)
+            .map(|s| s.id.clone())
+            .collect();
 
         for (shot_id, list) in &mut self.candidates {
             if list.is_empty() {
@@ -234,6 +240,11 @@ impl CharacterDatasetConfig {
             if self.manually_curated_shots.contains(shot_id)
                 || list.iter().any(|c| c.promoted_anchor)
             {
+                continue;
+            }
+            // AccessoryDetail shots (e.g. knee-down footwear close-ups) intentionally omit faces,
+            // so never auto-reject them when face embeddings return `None`.
+            if detail_shot_ids.contains(shot_id) && !list.iter().any(|c| c.vision_score.is_some()) {
                 continue;
             }
             let thresh = thresholds
@@ -320,6 +331,9 @@ impl CharacterDatasetConfig {
                             }
                             CharacterShotCategory::FullBody | CharacterShotCategory::Action => {
                                 sum.full_body += 1;
+                            }
+                            CharacterShotCategory::AccessoryDetail => {
+                                sum.detail_shots += 1;
                             }
                             CharacterShotCategory::Anchor
                             | CharacterShotCategory::MediumPortrait

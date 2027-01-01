@@ -1,12 +1,15 @@
-use rune::tok::{Theme, radius, type_};
-use rune::{Color, Cursor, El, col, el, row, text};
+use std::path::PathBuf;
 
-use crate::State;
+use rune::tok::{Theme, radius, type_};
+use rune::{Color, Cursor, El, PayloadHoverPhase, Tx, col, el, row, text, text_input};
+
 use crate::models::ReferenceSupport;
 use crate::project::{
     CharacterDatasetConfig, CharacterModelProfile, CharacterRunMode, CharacterShotSpec, WorkItem,
+    is_image_path,
 };
 use crate::ui::widgets::{SemanticColors, status_badge, tip};
+use crate::{DragHoverTarget, LigmaDragItem, State};
 
 use super::{ShotLiveStatus, format_yaw_label, mutate_char_cfg};
 
@@ -218,6 +221,27 @@ pub(super) fn render_shot_row(
         ));
     }
 
+    let id_attach = item_id.to_owned();
+    let sid_attach = shot.id.clone();
+    right_controls = right_controls.child(tip(
+        el().key(format!("char-attach-{ui_key}"))
+            .role("button")
+            .label(format!("Attach existing output or asset to {}", shot.label))
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(6.0)
+            .py(2.0)
+            .radius(4.0)
+            .fill(t.control_track)
+            .hover_fill(accent.alpha(0.22))
+            .on_press(move |s: &mut State| {
+                s.open_attach_character_shot_modal(id_attach.clone(), sid_attach.clone());
+            })
+            .child(text("+ Attach").font(type_::MONO_CAPTION).color(t.text)),
+        tips,
+        "Reuse an existing image from Outputs, Assets, or disk on this shot without regenerating (or drag & drop directly onto this shot card)",
+    ));
+
     let reroll_base = el()
         .key(format!("char-reroll-{ui_key}"))
         .role("button")
@@ -287,6 +311,19 @@ pub(super) fn render_shot_row(
     }
 
     let grid_bypasses_en = is_stage1 && cfg.use_turnaround_grid_stage1;
+    let shot_drop_target = DragHoverTarget::CharacterShot {
+        work_item_id: item_id.to_owned(),
+        shot_id: shot.id.clone(),
+    };
+    let drop_p = shot_drop_target.clone();
+    let drop_f = shot_drop_target.clone();
+    let drop_hovered = s.drag_hover_target.as_ref() == Some(&shot_drop_target);
+    let id_drop_in = item_id.to_owned();
+    let sid_drop_in = shot.id.clone();
+    let id_drop_os = item_id.to_owned();
+    let sid_drop_os = shot.id.clone();
+    let id_expand = item_id.to_owned();
+
     let mut card = col()
         .key(format!("char-shot-row-{ui_key}"))
         .w_full()
@@ -294,12 +331,63 @@ pub(super) fn render_shot_row(
         .py(5.0)
         .gap(4.0)
         .radius(radius::SM)
-        .fill(t.bg.alpha(if shot.enabled || grid_bypasses_en {
-            0.58
+        .fill(if drop_hovered {
+            accent.alpha(0.16)
         } else {
-            0.28
-        }))
-        .border(1.0, t.card_border)
+            t.bg.alpha(if shot.enabled || grid_bypasses_en {
+                0.58
+            } else {
+                0.28
+            })
+        })
+        .border(1.0, if drop_hovered { accent } else { t.card_border })
+        .accepts_payload(|_: &State, payload| {
+            payload
+                .downcast_ref::<LigmaDragItem>()
+                .is_some_and(|d| match d {
+                    LigmaDragItem::Asset { rel_path } | LigmaDragItem::Output { rel_path, .. } => {
+                        is_image_path(rel_path)
+                    }
+                    LigmaDragItem::MultiAssets { rel_paths } => {
+                        rel_paths.iter().any(|p| is_image_path(p))
+                    }
+                    LigmaDragItem::MultiOutputs { items } => {
+                        items.iter().any(|(_, p)| is_image_path(p))
+                    }
+                    LigmaDragItem::WorkItem { .. } | LigmaDragItem::Folder { .. } => false,
+                })
+        })
+        .on_payload_hover(move |s: &mut State, hover, _tx: &mut Tx| {
+            if hover.phase() == PayloadHoverPhase::Leave {
+                if s.drag_hover_target.as_ref() == Some(&drop_p) {
+                    s.drag_hover_target = None;
+                }
+            } else {
+                s.drag_hover_target = Some(drop_p.clone());
+            }
+        })
+        .on_payload_drop_as(
+            move |s: &mut State, dragged: &LigmaDragItem, _pt, _tx: &mut Tx| {
+                s.attach_dropped_item_to_character_shot(&id_drop_in, &sid_drop_in, dragged);
+            },
+        )
+        .on_drop_hover(move |s: &mut State, inside: bool, _tx: &mut Tx| {
+            if inside {
+                s.drag_hover_target = Some(drop_f.clone());
+            } else if s.drag_hover_target.as_ref() == Some(&drop_f) {
+                s.drag_hover_target = None;
+            }
+        })
+        .on_drop_files(move |s: &mut State, files: &[PathBuf], _tx: &mut Tx| {
+            s.drag_hover_target = None;
+            if !files.is_empty() {
+                s.spawn_import_character_shot_files(
+                    id_drop_os.clone(),
+                    sid_drop_os.clone(),
+                    files.to_vec(),
+                );
+            }
+        })
         .child(
             row()
                 .key(format!("char-shot-hdr-{ui_key}"))
@@ -364,13 +452,7 @@ pub(super) fn render_shot_row(
                                 .shrink()
                                 .min_w(0.0)
                                 .on_press(move |s: &mut State| {
-                                    if s.expanded_character_shot_id.as_deref()
-                                        == Some(sid_expand.as_str())
-                                    {
-                                        s.expanded_character_shot_id = None;
-                                    } else {
-                                        s.expanded_character_shot_id = Some(sid_expand.clone());
-                                    }
+                                    s.toggle_expanded_character_shot(&id_expand, &sid_expand);
                                 })
                                 .child(
                                     text(format!(
@@ -695,7 +777,7 @@ pub(super) fn render_shot_row(
             .key(format!("char-shot-details-{ui_key}"))
             .w_full()
             .padding(6.0)
-            .gap(4.0)
+            .gap(5.0)
             .radius(4.0)
             .fill(t.card.alpha(0.55))
             .border(1.0, t.card_border)
@@ -712,9 +794,103 @@ pub(super) fn render_shot_row(
                 .font(type_::MONO_CAPTION)
                 .color(accent)
                 .wrap(),
-            )
+            );
+        if let Some(ed) = s
+            .expanded_shot_edits
+            .as_ref()
+            .filter(|e| e.work_item_id == item_id && e.shot_id == shot.id)
+        {
+            let shot_field = |key: String,
+                              lbl: &'static str,
+                              edit: &rune::TextEdit,
+                              accessor: fn(
+                &mut crate::ExpandedShotEdits,
+            ) -> &mut rune::TextEdit|
+             -> El {
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(6.0)
+                    .child(
+                        text(lbl)
+                            .w(88.0)
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text_secondary)
+                            .truncate(),
+                    )
+                    .child(
+                        text_input(edit, type_::MONO_CAPTION)
+                            .key(key)
+                            .label(lbl)
+                            .grow(1.0)
+                            .min_w(160.0)
+                            .px(6.0)
+                            .py(3.0)
+                            .radius(radius::SM)
+                            .fill(t.bg.alpha(0.6))
+                            .border(1.0, t.card_border)
+                            .color(t.text)
+                            .on_edit(move |s: &mut State| {
+                                let ed = s.expanded_shot_edits.get_or_insert_with(Default::default);
+                                accessor(ed)
+                            })
+                            .on_submit(|s: &mut State, _tx: &mut Tx| {
+                                s.apply_expanded_shot_edits();
+                            }),
+                    )
+            };
+            details = details
+                .child(shot_field(
+                    format!("char-shot-ed-lbl-{ui_key}"),
+                    "Title",
+                    &ed.label,
+                    |e| &mut e.label,
+                ))
+                .child(shot_field(
+                    format!("char-shot-ed-body-{ui_key}"),
+                    "Prompt Body",
+                    &ed.prompt_body,
+                    |e| &mut e.prompt_body,
+                ))
+                .child(shot_field(
+                    format!("char-shot-ed-outfit-{ui_key}"),
+                    "Outfit Hint",
+                    &ed.outfit_hint,
+                    |e| &mut e.outfit_hint,
+                ))
+                .child(shot_field(
+                    format!("char-shot-ed-cap-{ui_key}"),
+                    "Caption Tmpl",
+                    &ed.caption_template,
+                    |e| &mut e.caption_template,
+                ))
+                .child(
+                    row().w_full().justify_end().child(
+                        el().key(format!("char-shot-ed-apply-{ui_key}"))
+                            .role("button")
+                            .label("Save inline shot edits")
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(8.0)
+                            .py(3.0)
+                            .radius(4.0)
+                            .fill(accent.alpha(0.22))
+                            .hover_fill(accent.alpha(0.35))
+                            .on_press(|s: &mut State| {
+                                s.apply_expanded_shot_edits();
+                            })
+                            .child(
+                                text("Apply Shot Edits")
+                                    .font(type_::MONO_CAPTION)
+                                    .color(accent),
+                            ),
+                    ),
+                );
+        }
+        details = details
             .child(
-                text(format!("Prompt: {composed}"))
+                text(format!("Composed Prompt: {composed}"))
                     .max_w_full()
                     .font(type_::MONO_CAPTION)
                     .color(t.text_secondary)

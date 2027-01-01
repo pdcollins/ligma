@@ -488,6 +488,7 @@ impl CharacterDatasetConfig {
                 cleaned
             }
         };
+        let mut missing_phrases: Vec<String> = Vec::new();
         for tag in active_tags {
             let cap_phrase = tag.effective_caption_phrase();
             if cap_phrase.is_empty() {
@@ -499,7 +500,28 @@ impl CharacterDatasetConfig {
                     .to_ascii_lowercase()
                     .contains(&tok.to_ascii_lowercase());
             if !already_present {
-                caption = format!("{}, {cap_phrase}", caption.trim_end_matches(['.', ',']));
+                missing_phrases.push(cap_phrase);
+            }
+        }
+        // Front-load active concept caption phrases right after `{trigger}, <framing>` so
+        // Qwen3 / T5 / CLIP-77 cross-attention weights the accessory token strongly instead of
+        // burying it at the very end of a long scene description.
+        if !missing_phrases.is_empty() {
+            let injected = missing_phrases.join(", ");
+            let parts: Vec<&str> = caption
+                .split(',')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .collect();
+            if parts.len() >= 3 {
+                let mut rebuilt: Vec<&str> = Vec::with_capacity(parts.len() + 1);
+                rebuilt.push(parts[0]);
+                rebuilt.push(parts[1]);
+                rebuilt.push(&injected);
+                rebuilt.extend_from_slice(&parts[2..]);
+                caption = rebuilt.join(", ");
+            } else {
+                caption = format!("{}, {injected}", caption.trim_end_matches(['.', ',']));
             }
         }
         caption

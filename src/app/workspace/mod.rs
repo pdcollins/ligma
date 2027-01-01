@@ -155,10 +155,14 @@ impl State {
         self.delete_folder_confirm = None;
         self.delete_multi_confirm = None;
         self.delete_unlinked_outputs_confirm = None;
+        self.rewrite_character_shots_confirm = None;
+        self.attach_character_shot_modal = None;
+        self.attach_shot_search = TextEdit::default();
         self.model_change_confirm = None;
         self.restore_output_modal = None;
         self.variations_modal = None;
         self.expanded_character_shot_id = None;
+        self.expanded_shot_edits = None;
         self.inspected_character_candidates.clear();
         self.project_files = ProjectFilesSnapshot::default();
         self.project_dirty = false;
